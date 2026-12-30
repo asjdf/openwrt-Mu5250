@@ -276,6 +276,17 @@ tune_runtime() {
 	[ -w /sys/devices/system/cpu/qcom_lpm/parameters/sleep_disabled ] && \
 		{ echo N > /sys/devices/system/cpu/qcom_lpm/parameters/sleep_disabled; } 2>/dev/null || :
 	{ echo 0 > /proc/sys/vm/compaction_proactiveness; } 2>/dev/null || :
+	for _sched in /sys/block/mmcblk*/queue/scheduler; do
+		[ -r "$_sched" ] && [ -w "$_sched" ] || continue
+		_sval="$(cat "$_sched" 2>/dev/null || :)"
+		case "$_sval" in
+			*"[bfq]"*)
+				case " $_sval " in
+					*" mq-deadline "*) echo mq-deadline > "$_sched" 2>/dev/null || : ;;
+				esac
+				;;
+		esac
+	done
 
 	usb_ext="$(cat /sys/class/power_supply/usb/online 2>/dev/null || echo 0)"
 	case "$(cat /sys/class/typec/port0/power_role 2>/dev/null || :)" in
