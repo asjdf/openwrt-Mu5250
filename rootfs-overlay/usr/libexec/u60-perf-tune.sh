@@ -32,7 +32,11 @@ tune_ini_file() {
 	# - Unlock full 30 dBm (1000 mW) INI TX power ceiling on 2.4 GHz & 5/6 GHz (TxPower2g=30, TxPower5g=30)
 	awk -v ipa_cfg="$_ipa_cfg" '
 	BEGIN {
-		fisa = (ipa_cfg != "0" && ipa_cfg != "0x0" && ipa_cfg != "") ? "1" : "0"
+		if (ipa_cfg != "0" && ipa_cfg != "0x0" && ipa_cfg != "") {
+			fisa = "1"
+		} else {
+			fisa = "0"
+		}
 		kv["oem_6g_support_disable"] = "0"
 		kv["BandCapability"] = "7"
 		kv["gIPAConfig"] = ipa_cfg
@@ -49,15 +53,23 @@ tune_ini_file() {
 		kv["dp_rx_fisa_lru_del_enable"] = fisa
 		kv["dp_rx_refill_buff_pool"] = "1"
 		kv["dp_reo_dst_ring"] = "3584"
-		kv["dp_max_clients"] = (fisa == "1") ? "16" : "64"
 		kv["cfr_disable"] = "1"
 		kv["spectral_disable"] = "1"
 		kv["gRuntimePM"] = "2"
 		kv["gRuntimePMDelay"] = "500"
-		kv["dp_tx_desc"] = (fisa == "1") ? "512" : "2048"
-		kv["dp_tx_ext_desc"] = (fisa == "1") ? "512" : "2048"
-		kv["dp_tx_compl_ring_size"] = (fisa == "1") ? "512" : "2048"
-		kv["gBusBandwidthVeryHighThreshold"] = (fisa == "1") ? "10000" : "1500"
+		if (fisa == "1") {
+			kv["dp_max_clients"] = "16"
+			kv["dp_tx_desc"] = "512"
+			kv["dp_tx_ext_desc"] = "512"
+			kv["dp_tx_compl_ring_size"] = "512"
+			kv["gBusBandwidthVeryHighThreshold"] = "10000"
+		} else {
+			kv["dp_max_clients"] = "64"
+			kv["dp_tx_desc"] = "2048"
+			kv["dp_tx_ext_desc"] = "2048"
+			kv["dp_tx_compl_ring_size"] = "2048"
+			kv["gBusBandwidthVeryHighThreshold"] = "1500"
+		}
 		order[1]  = "oem_6g_support_disable"
 		order[2]  = "BandCapability"
 		order[3]  = "gIPAConfig"
