@@ -15,6 +15,7 @@
 #define MAX_CARRIERS  6
 #define MAX_SMS_ITEMS 16
 #define MAX_OC_NODES  32
+#define MAX_OC_GROUPS 8
 #define MAX_VM_ITEMS_UI  16
 #define MAX_CALL_HIST_UI 20
 #define MAX_PLMN_ITEMS   16
@@ -294,14 +295,29 @@ typedef struct {
     uint32_t ambr_pend_until;
 
     /* OpenClash */
+    int      oc_configured;
     int      oc_running;
+    char     oc_config_name[40];
+    char     oc_en_mode[16];
+    int      oc_cn_port;
+    char     oc_core[28];
     char     oc_mode[12];
     uint32_t oc_mode_pend_until;
+    uint32_t oc_test_pend_until;
+    uint32_t oc_refresh_pend_until;
     char     oc_group[32];
-    char oc_now[40];
-    char oc_nodes[MAX_OC_NODES][40];
-    int  oc_delays[MAX_OC_NODES];
-    int  oc_node_n;
+    char     oc_groups[MAX_OC_GROUPS][32];
+    int      oc_group_n;
+    char     oc_now[40];
+    int      oc_now_delay;
+    int      oc_conn_cnt;
+    int      oc_mem_mb;
+    uint64_t oc_rx_bytes;
+    uint64_t oc_tx_bytes;
+    long     oc_ts;
+    char     oc_nodes[MAX_OC_NODES][40];
+    int      oc_delays[MAX_OC_NODES];
+    int      oc_node_n;
 
     /* Private Network (WireGuard + OSPF + iBGP) */
     int      corp_configured;
@@ -482,7 +498,9 @@ void state_nbr_tick(u60_state_t *s, int on_nbr_page, int screen_on, uint32_t now
 
 /* Refresh SMS / OpenClash detail caches asynchronously when entering subpages */
 void state_request_sms_refresh(void);
+void state_oc_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
 void state_request_oc_refresh(void);
+void state_request_oc_refresh_ui(u60_state_t *s, uint32_t now_ms);
 void state_act_ip_check(u60_state_t *s, uint32_t now_ms);
 void state_act_latency_check(u60_state_t *s, uint32_t now_ms);
 void state_act_nfc_toggle(u60_state_t *s, int enable, uint32_t now_ms);
@@ -514,8 +532,9 @@ void state_act_nbr_sweep(u60_state_t *s, uint32_t now_ms);
 void state_act_refresh_ambr(u60_state_t *s, uint32_t now_ms);
 void state_act_oc_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_oc_mode(u60_state_t *s, const char *mode, uint32_t now_ms);
+void state_act_oc_group(u60_state_t *s, const char *group, uint32_t now_ms);
 void state_act_oc_select(u60_state_t *s, const char *node);
-void state_act_oc_test_delays(const u60_state_t *s);
+void state_act_oc_test_delays(u60_state_t *s, uint32_t now_ms);
 void state_corp_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
 void state_request_corp_refresh(u60_state_t *s, uint32_t now_ms);
 void state_act_corp_toggle(u60_state_t *s, int enable, uint32_t now_ms);

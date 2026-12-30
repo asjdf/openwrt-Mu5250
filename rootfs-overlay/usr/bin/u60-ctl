@@ -163,16 +163,62 @@ function oc_sync_global_selector(inf, force_real_node) {
 	}
 }
 
-function build_oc_lcd_summary() {
+function build_oc_lcd_summary(req_group) {
 	let inf = oc_auth_info();
-	let pid = sh('pidof clash clash_meta mihomo');
+	let cfg_path = trim('' + (inf.ctx.get('openclash', 'config', 'config_path') || ''));
+	let en_mode = trim('' + (inf.ctx.get('openclash', 'config', 'en_mode') || inf.ctx.get('openclash', 'config', 'operation_mode') || 'fake-ip'));
+	let found_cfg = '';
+	if (cfg_path && fs.stat(cfg_path)) {
+		found_cfg = cfg_path;
+	} else {
+		found_cfg = trim(sh('ls -1 /etc/openclash/config/*.yaml /etc/openclash/config/*.yml 2>/dev/null | head -n 1'));
+	}
+	let configured = length(found_cfg) > 0 ? 1 : 0;
+	let config_name = '';
+	if (configured) {
+		let segs = split(found_cfg, '/');
+		config_name = '' + (segs[length(segs) - 1] || '');
+	}
+
+	let pid = trim(sh('pidof clash clash_meta mihomo'));
 	let running = length(pid) > 0;
-	let cfg_j = running ? safe_json(sh(`curl -sS -m 2 ${inf.hdr} http://127.0.0.1:${inf.port}/configs`), {}) : {};
-	let prx_j = running ? safe_json(sh(`curl -sS -m 2 ${inf.hdr} http://127.0.0.1:${inf.port}/proxies`), {}) : {};
-	let prx   = prx_j.proxies || {};
-	let grp_name = oc_find_main_group(prx);
-	if (!grp_name && prx['GLOBAL'] && type(prx['GLOBAL'].all) == 'array')
-		grp_name = 'GLOBAL';
+	let cfg_j  = running ? safe_json(sh(`curl -sS -m 1 ${inf.hdr} http://127.0.0.1:${inf.port}/configs`), {}) : {};
+	let prx_j  = running ? safe_json(sh(`curl -sS -m 1 ${inf.hdr} http://127.0.0.1:${inf.port}/proxies`), {}) : {};
+	let ver_j  = running ? safe_json(sh(`curl -sS -m 1 ${inf.hdr} http://127.0.0.1:${inf.port}/version`), {}) : {};
+	let conn_j = running ? safe_json(sh(`curl -sS -m 1 ${inf.hdr} http://127.0.0.1:${inf.port}/connections`), {}) : {};
+	let prx    = prx_j.proxies || {};
+
+	let groups = [];
+	if (running) {
+		for (let cand in ['默认代理', 'Proxy', '节点选择', '🚀 节点选择']) {
+			if (length(groups) >= 8) break;
+			if (prx[cand] && prx[cand].type == 'Selector' && type(prx[cand].all) == 'array')
+				push(groups, cand);
+		}
+		for (let k in keys(prx)) {
+			if (length(groups) >= 8) break;
+			if (k != 'GLOBAL' && index(groups, k) < 0 && prx[k] && prx[k].type == 'Selector' && type(prx[k].all) == 'array')
+				push(groups, k);
+		}
+	}
+
+	let grp_file = '/tmp/u60-oc-lcd-group';
+	let grp_name = '';
+	let req_g = trim('' + (req_group || ''));
+	if (running && req_g && prx[req_g] && prx[req_g].type == 'Selector' && type(prx[req_g].all) == 'array') {
+		grp_name = req_g;
+		fs.writefile(grp_file, req_g);
+	} else if (running) {
+		let saved_g = trim('' + (fs.readfile(grp_file) || ''));
+		if (saved_g && prx[saved_g] && prx[saved_g].type == 'Selector' && type(prx[saved_g].all) == 'array') {
+			grp_name = saved_g;
+		} else {
+			grp_name = oc_find_main_group(prx);
+		}
+		if (!grp_name && prx['GLOBAL'] && type(prx['GLOBAL'].all) == 'array')
+			grp_name = 'GLOBAL';
+	}
+
 	let grp = grp_name ? prx[grp_name] : null;
 	let nodes = [];
 	if (grp && type(grp.all) == 'array') {
@@ -191,12 +237,49 @@ function build_oc_lcd_summary() {
 		if (gn != grp_name && (!prx[gn] || prx[gn].type != 'Selector') && grp && type(grp.all) == 'array' && index(grp.all, gn) >= 0)
 			sel_now = gn;
 	}
+	let now_delay = 0;
+	if (running && sel_now && prx[sel_now]) {
+		let nh = (type(prx[sel_now].history) == 'array') ? prx[sel_now].history : [];
+		if (length(nh) > 0) now_delay = int(nh[length(nh) - 1]?.delay || 0, 10);
+	}
+
+	let core = 'Mihomo';
+	if (running && ver_j.version) {
+		let vv = trim('' + ver_j.version);
+		if (length(vv) > 0 && length(vv) <= 16)
+			core = substr((ver_j.meta ? 'Mihomo ' : 'Clash ') + vv, 0, 24);
+	}
+	let conn_cnt = (running && type(conn_j.connections) == 'array') ? length(conn_j.connections) : 0;
+	let rx_bytes = running ? int(conn_j.downloadTotal || 0, 10) : 0;
+	let tx_bytes = running ? int(conn_j.uploadTotal || 0, 10) : 0;
+	let mem_mb = running ? int((conn_j.memory || 0) / 1048576, 10) : 0;
+	if (running && mem_mb <= 0) {
+		let first_pid = split(pid, /\s+/)[0] || '';
+		if (first_pid) {
+			let stxt = fs.readfile(`/proc/${first_pid}/status`) || '';
+			let mm = match(stxt, /VmRSS:\s*([0-9]+)/);
+			if (mm) mem_mb = int(int(mm[1], 10) / 1024, 10);
+		}
+	}
+
 	return {
 		ok: true,
+		configured,
 		running,
+		config_name,
+		en_mode,
+		cn_port: inf.port,
+		core,
 		mode: cur_mode,
 		group: grp_name || '默认代理',
+		groups,
 		now: sel_now,
+		now_delay,
+		conn_cnt,
+		mem_mb,
+		rx_bytes,
+		tx_bytes,
+		ts: time(),
 		nodes
 	};
 }
@@ -2495,8 +2578,8 @@ if (cmd == 'signaling') {
 		mode: lc(cfg_j.mode || inf.mode || 'rule'),
 		proxies: prx_j.proxies || {}
 	}));
-} else if (cmd == 'oc-lcd-summary') {
-	print(sprintf('%J\n', build_oc_lcd_summary()));
+} else if (cmd == 'oc-lcd-summary' || cmd == 'oc-group') {
+	print(sprintf('%J\n', build_oc_lcd_summary(ARGV[1] || '')));
 } else if (cmd == 'oc-sync-global') {
 	let inf = oc_auth_info();
 	oc_sync_global_selector(inf, inf.mode == 'global');

@@ -69,6 +69,13 @@ static int      g_bk_auto_sms = 0;
 static int      g_bk_auto_mc = 0;
 static int      g_saved_wf_mask = 2; /* bit0=2.4G, bit1=5G, bit2=6G; default 5G */
 static uint32_t g_last_nbr_poll_ms = 0;
+static uint32_t g_last_oc_poll_ms = 0;
+static uint32_t g_oc_test_cmd_ms  = 0;
+static int      g_prev_oc_active  = 0;
+static ino_t    g_oc_ino  = 0;
+static time_t   g_oc_sec  = 0;
+static long     g_oc_nsec = -1;
+static off_t    g_oc_size = -1;
 static uint32_t g_last_corp_poll_ms  = 0;
 static uint32_t g_last_corp_probe_ms = 0;
 static uint32_t g_corp_probe_cmd_ms  = 0;
@@ -357,6 +364,9 @@ void state_init(u60_state_t *s)
     s->dt2w = 1;
     s->unit_mb_s = 0;
     s->show_bat_pct = 1;
+    s->oc_cn_port = 9999;
+    snprintf(s->oc_en_mode, sizeof(s->oc_en_mode), "fake-ip");
+    snprintf(s->oc_core, sizeof(s->oc_core), "Mihomo");
     s->corp_handshake_age = -1;
     s->corp_rtt_peer_ms = -2;
     s->corp_rtt_core_ms = -2;
@@ -399,6 +409,8 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->rev_chg_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_mode_pend_until)) return 1;
+    if (ms_before(now_ms, s->oc_test_pend_until)) return 1;
+    if (ms_before(now_ms, s->oc_refresh_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_probe_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_refresh_pend_until)) return 1;
@@ -597,11 +609,69 @@ static void parse_voice_history(u60_state_t *s)
     }
 }
 
-static void parse_oc_cache(u60_state_t *s)
+static uint64_t json_get_u64(const char *obj, const char *key, uint64_t def);
+
+static void parse_oc_cache(u60_state_t *s, uint32_t now_ms)
 {
     static char buf[32768];
     if (read_file_buf(OC_CACHE, buf, sizeof(buf)) <= 10) return;
-    json_get(buf, "mode", s->oc_mode, sizeof(s->oc_mode));
+
+    char v[16];
+    s->oc_configured = (int)json_get_int(buf, "configured", s->oc_configured);
+    if (json_get(buf, "running", v, sizeof(v))) {
+        int live_oc = (!strcmp(v, "true") || !strcmp(v, "1"));
+        if (ms_before(now_ms, s->oc_pend_until)) {
+            if ((now_ms - s->oc_cmd_ms) >= 2400 && live_oc == s->oc_pend_val) {
+                s->oc_pend_until = 0;
+                s->oc_running = live_oc;
+            }
+        } else {
+            s->oc_pend_until = 0;
+            s->oc_running = live_oc;
+        }
+    }
+    if (!ms_before(now_ms, s->oc_mode_pend_until)) {
+        json_get(buf, "mode", s->oc_mode, sizeof(s->oc_mode));
+        s->oc_mode_pend_until = 0;
+    }
+    json_get(buf, "config_name", s->oc_config_name, sizeof(s->oc_config_name));
+    json_get(buf, "en_mode", s->oc_en_mode, sizeof(s->oc_en_mode));
+    s->oc_cn_port = (int)json_get_int(buf, "cn_port", s->oc_cn_port > 0 ? s->oc_cn_port : 9999);
+    json_get(buf, "core", s->oc_core, sizeof(s->oc_core));
+    s->oc_now_delay = (int)json_get_int(buf, "now_delay", 0);
+    s->oc_conn_cnt  = (int)json_get_int(buf, "conn_cnt", 0);
+    s->oc_mem_mb    = (int)json_get_int(buf, "mem_mb", 0);
+    s->oc_rx_bytes  = json_get_u64(buf, "rx_bytes", 0);
+    s->oc_tx_bytes  = json_get_u64(buf, "tx_bytes", 0);
+    s->oc_ts        = (long)json_get_int(buf, "ts", 0);
+
+    char grp_arr[1024];
+    if (json_get(buf, "groups", grp_arr, sizeof(grp_arr))) {
+        s->oc_group_n = 0;
+        const char *gp = grp_arr;
+        while (*gp && s->oc_group_n < MAX_OC_GROUPS) {
+            const char *q1 = strchr(gp, '"');
+            if (!q1) break;
+            const char *q2 = strchr(q1 + 1, '"');
+            if (!q2) break;
+            size_t gl = (size_t)(q2 - (q1 + 1));
+            if (gl > 0) {
+                if (gl >= sizeof(s->oc_groups[0])) gl = sizeof(s->oc_groups[0]) - 1;
+                memcpy(s->oc_groups[s->oc_group_n], q1 + 1, gl);
+                s->oc_groups[s->oc_group_n][gl] = 0;
+                s->oc_group_n++;
+            }
+            gp = q2 + 1;
+        }
+    } else if (!s->oc_running) {
+        s->oc_group_n = 0;
+    }
+
+    s->oc_refresh_pend_until = 0;
+    if (!s->oc_running || !g_oc_test_cmd_ms || (uint32_t)(now_ms - g_oc_test_cmd_ms) >= 1200u) {
+        s->oc_test_pend_until = 0;
+        g_oc_test_cmd_ms = 0;
+    }
 
     /* Fast compact format from `u60-ctl oc-lcd-summary` (never truncates large subscriptions) */
     char nodes_arr[8192];
@@ -609,6 +679,11 @@ static void parse_oc_cache(u60_state_t *s)
         json_get(buf, "group", s->oc_group, sizeof(s->oc_group));
         json_get(buf, "now", s->oc_now, sizeof(s->oc_now));
         s->oc_node_n = 0;
+        if (!s->oc_running) {
+            s->oc_now[0] = 0;
+            s->oc_now_delay = 0;
+            return;
+        }
         const char *p = nodes_arr;
         const char *lim = nodes_arr + strlen(nodes_arr);
         while (s->oc_node_n < MAX_OC_NODES && (p = next_obj(p, lim)) != NULL) {
@@ -1053,17 +1128,15 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         changed = 1;
     }
 
-    static time_t g_oc_sec = 0;
-    static long   g_oc_nsec = -1;
-    static off_t  g_oc_size = -1;
     struct stat ost;
     if (stat(OC_CACHE, &ost) == 0 &&
-        (ost.st_mtim.tv_sec != g_oc_sec || ost.st_mtim.tv_nsec != g_oc_nsec || ost.st_size != g_oc_size)) {
+        (ost.st_ino != g_oc_ino || ost.st_mtim.tv_sec != g_oc_sec ||
+         ost.st_mtim.tv_nsec != g_oc_nsec || ost.st_size != g_oc_size)) {
+        g_oc_ino  = ost.st_ino;
         g_oc_sec  = ost.st_mtim.tv_sec;
         g_oc_nsec = ost.st_mtim.tv_nsec;
         g_oc_size = ost.st_size;
-        parse_oc_cache(s);
-        s->oc_mode_pend_until = 0;
+        parse_oc_cache(s, now_ms);
         changed = 1;
     }
 
@@ -2032,14 +2105,9 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         else snprintf(s->power_mode, sizeof(s->power_mode), "battery");
     }
 
-    /* Auto-refresh OpenClash & SMS caches on startup / state change so Cover & Tools stay live */
-    static uint32_t g_last_oc_req_ms = 0;
+    /* Auto-refresh SMS cache on startup / state change so Cover & Tools stay live */
     static int      g_prev_sms_total = -1;
     static char     g_prev_sms_time[24] = "";
-    if (s->oc_running && (!s->oc_now[0] || (now_ms - g_last_oc_req_ms) >= 25000)) {
-        g_last_oc_req_ms = now_ms;
-        state_request_oc_refresh();
-    }
     if (g_prev_sms_total == -1 || s->sms_total != g_prev_sms_total || strcmp(s->sms_latest_time, g_prev_sms_time) != 0) {
         g_prev_sms_total = s->sms_total;
         snprintf(g_prev_sms_time, sizeof(g_prev_sms_time), "%s", s->sms_latest_time);
@@ -2186,9 +2254,32 @@ void state_request_sms_refresh(void)
     run_bg("/usr/bin/u60-ctl sms-list > " SMS_CACHE ".tmp && mv " SMS_CACHE ".tmp " SMS_CACHE);
 }
 
+void state_oc_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms)
+{
+    if (!screen_on) {
+        g_prev_oc_active = 0;
+        return;
+    }
+    int entered = (active_view && !g_prev_oc_active);
+    g_prev_oc_active = active_view ? 1 : 0;
+    if (s && ms_before(now_ms, s->oc_pend_until)) return;
+    uint32_t interval = active_view ? ((s && s->oc_running) ? 3000u : 5000u) : 25000u;
+    if (entered || g_last_oc_poll_ms == 0 || (uint32_t)(now_ms - g_last_oc_poll_ms) >= interval) {
+        g_last_oc_poll_ms = now_ms ? now_ms : 1u;
+        run_bg("/usr/bin/u60-ctl oc-lcd-summary > " OC_CACHE ".tmp.$$ && mv -f " OC_CACHE ".tmp.$$ " OC_CACHE);
+    }
+}
+
 void state_request_oc_refresh(void)
 {
-    run_bg("/usr/bin/u60-ctl oc-lcd-summary > " OC_CACHE ".tmp && mv " OC_CACHE ".tmp " OC_CACHE);
+    run_bg("/usr/bin/u60-ctl oc-lcd-summary > " OC_CACHE ".tmp.$$ && mv -f " OC_CACHE ".tmp.$$ " OC_CACHE);
+}
+
+void state_request_oc_refresh_ui(u60_state_t *s, uint32_t now_ms)
+{
+    g_last_oc_poll_ms = now_ms ? now_ms : 1u;
+    if (s) s->oc_refresh_pend_until = ms_deadline(now_ms, 5000);
+    run_bg("/usr/bin/u60-ctl oc-lcd-summary > " OC_CACHE ".tmp.$$ && mv -f " OC_CACHE ".tmp.$$ " OC_CACHE);
 }
 
 int state_act_wifi_toggle(u60_state_t *s, int band_idx, int enable, uint32_t now_ms)
@@ -2702,9 +2793,15 @@ void state_act_oc_toggle(u60_state_t *s, int enable, uint32_t now_ms)
     s->oc_pend_val = s->oc_running;
     s->oc_cmd_ms = now_ms;
     s->oc_pend_until = ms_deadline(now_ms, 12000);
-    char cmd[192];
+    g_last_oc_poll_ms = now_ms ? now_ms : 1u;
+    if (!enable) {
+        s->oc_conn_cnt = 0;
+        s->oc_mem_mb = 0;
+        s->oc_now_delay = 0;
+    }
+    char cmd[256];
     snprintf(cmd, sizeof(cmd),
-             "/usr/bin/u60-ctl oc-toggle %d && sleep 3 && /usr/bin/u60-ctl oc-lcd-summary > %s.tmp && mv %s.tmp %s",
+             "/usr/bin/u60-ctl oc-toggle %d && sleep 3 && /usr/bin/u60-ctl oc-lcd-summary > %s.tmp.$$ && mv -f %s.tmp.$$ %s",
              enable ? 1 : 0, OC_CACHE, OC_CACHE, OC_CACHE);
     run_bg(cmd);
 }
@@ -2713,32 +2810,55 @@ void state_act_oc_mode(u60_state_t *s, const char *mode, uint32_t now_ms)
 {
     snprintf(s->oc_mode, sizeof(s->oc_mode), "%s", mode);
     s->oc_mode_pend_until = ms_deadline(now_ms, 4500);
+    g_last_oc_poll_ms = now_ms ? now_ms : 1u;
     char sq_m[32];
     shell_sq_escape(sq_m, sizeof(sq_m), mode);
-    char cmd[192];
+    char cmd[256];
     snprintf(cmd, sizeof(cmd),
-             "/usr/bin/u60-ctl oc-mode %s && /usr/bin/u60-ctl oc-lcd-summary > %s.tmp && mv %s.tmp %s",
+             "/usr/bin/u60-ctl oc-mode %s && /usr/bin/u60-ctl oc-lcd-summary > %s.tmp.$$ && mv -f %s.tmp.$$ %s",
              sq_m, OC_CACHE, OC_CACHE, OC_CACHE);
+    run_bg(cmd);
+}
+
+void state_act_oc_group(u60_state_t *s, const char *group, uint32_t now_ms)
+{
+    if (!s || !group || !group[0]) return;
+    snprintf(s->oc_group, sizeof(s->oc_group), "%s", group);
+    g_last_oc_poll_ms = now_ms ? now_ms : 1u;
+    char sq_grp[96];
+    shell_sq_escape(sq_grp, sizeof(sq_grp), group);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd),
+             "/usr/bin/u60-ctl oc-group %s > %s.tmp.$$ && mv -f %s.tmp.$$ %s",
+             sq_grp, OC_CACHE, OC_CACHE, OC_CACHE);
     run_bg(cmd);
 }
 
 void state_act_oc_select(u60_state_t *s, const char *node)
 {
     snprintf(s->oc_now, sizeof(s->oc_now), "%s", node);
+    for (int i = 0; i < s->oc_node_n; i++) {
+        if (!strcmp(s->oc_nodes[i], node)) {
+            s->oc_now_delay = s->oc_delays[i];
+            break;
+        }
+    }
     char sq_grp[96], sq_node[128];
     shell_sq_escape(sq_grp, sizeof(sq_grp), s->oc_group[0] ? s->oc_group : "默认代理");
     shell_sq_escape(sq_node, sizeof(sq_node), node);
     char cmd[384];
     snprintf(cmd, sizeof(cmd),
-             "/usr/bin/u60-ctl oc-select %s %s && /usr/bin/u60-ctl oc-lcd-summary > %s.tmp && mv %s.tmp %s",
+             "/usr/bin/u60-ctl oc-select %s %s && /usr/bin/u60-ctl oc-lcd-summary > %s.tmp.$$ && mv -f %s.tmp.$$ %s",
              sq_grp, sq_node, OC_CACHE, OC_CACHE, OC_CACHE);
     run_bg(cmd);
 }
 
-void state_act_oc_test_delays(const u60_state_t *s)
+void state_act_oc_test_delays(u60_state_t *s, uint32_t now_ms)
 {
-    (void)s;
-    run_bg("/usr/bin/u60-ctl oc-delay-all > " OC_CACHE ".tmp && mv " OC_CACHE ".tmp " OC_CACHE);
+    if (s) s->oc_test_pend_until = ms_deadline(now_ms, 15000);
+    g_oc_test_cmd_ms  = now_ms ? now_ms : 1u;
+    g_last_oc_poll_ms = g_oc_test_cmd_ms;
+    run_bg("/usr/bin/u60-ctl oc-delay-all > " OC_CACHE ".tmp.$$ && mv -f " OC_CACHE ".tmp.$$ " OC_CACHE);
 }
 
 void state_corp_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms)
@@ -3132,10 +3252,34 @@ void state_load_demo(u60_state_t *s)
     snprintf(s->clients[0].band, sizeof(s->clients[0].band), "5G");
     s->clients[0].signal_dbm = -48;
 
+    s->oc_configured = 1;
     s->oc_running = 1;
+    snprintf(s->oc_config_name, sizeof(s->oc_config_name), "demo.yaml");
+    snprintf(s->oc_en_mode, sizeof(s->oc_en_mode), "fake-ip");
+    s->oc_cn_port = 9999;
+    snprintf(s->oc_core, sizeof(s->oc_core), "Mihomo");
     snprintf(s->oc_mode, sizeof(s->oc_mode), "rule");
     snprintf(s->oc_group, sizeof(s->oc_group), "默认代理");
-    snprintf(s->oc_now, sizeof(s->oc_now), "HKG · IEPL 01");
+    s->oc_group_n = 2;
+    snprintf(s->oc_groups[0], sizeof(s->oc_groups[0]), "默认代理");
+    snprintf(s->oc_groups[1], sizeof(s->oc_groups[1]), "自动选择");
+    snprintf(s->oc_now, sizeof(s->oc_now), "HKG · Node 01");
+    s->oc_now_delay = 42;
+    s->oc_conn_cnt = 28;
+    s->oc_mem_mb = 36;
+    s->oc_rx_bytes = 12845056ULL;
+    s->oc_tx_bytes = 3145728ULL;
+    s->oc_node_n = 5;
+    snprintf(s->oc_nodes[0], sizeof(s->oc_nodes[0]), "HKG · Node 01");
+    snprintf(s->oc_nodes[1], sizeof(s->oc_nodes[1]), "SGP · Node 02");
+    snprintf(s->oc_nodes[2], sizeof(s->oc_nodes[2]), "JPN · Node 03");
+    snprintf(s->oc_nodes[3], sizeof(s->oc_nodes[3]), "TWN · Node 04");
+    snprintf(s->oc_nodes[4], sizeof(s->oc_nodes[4]), "USA · Node 05");
+    s->oc_delays[0] = 42;
+    s->oc_delays[1] = 58;
+    s->oc_delays[2] = 65;
+    s->oc_delays[3] = 118;
+    s->oc_delays[4] = 164;
     s->lat_oc_on = 1;
     snprintf(s->lat_oc_mode, sizeof(s->lat_oc_mode), "rule");
     {

@@ -37,7 +37,7 @@
 #define st_mtim st_mtimespec
 #endif
 
-#define NUM_PAGES 4
+#define NUM_PAGES 5
 #define MAX_NOTIFS 24
 #define MAX_DISMISSED_NOTIFS 192
 #define MAX_READ_SMS 256
@@ -117,6 +117,8 @@ enum {
     ACT_OC_MODE,
     ACT_OC_NODE,
     ACT_OC_TEST,
+    ACT_OC_REFRESH,
+    ACT_OC_GROUP,
     ACT_SPEEDTEST_TOGGLE,
     ACT_SPEEDTEST_SELECT,
     ACT_SPEEDTEST_MODE,
@@ -1400,6 +1402,13 @@ static int draw_main_statusbar(gfx_ctx_t *g, const u60_state_t *s, const gfx_the
         gfx_round_rect(g, vx, cy - 7, vw, 13, 3, vc, th->is_light ? 42 : 52, vc, th->is_light ? 175 : 195);
         gfx_text_vcenter(g, FONT_NUM, 9, vx + vw / 2, cy, "VPN", vc, 255, ALIGN_CENTER);
         rx = vx - 4;
+    }
+    if (s->oc_running && rx > 92) {
+        gfx_col_t oc = (strcmp(s->oc_mode, "direct") != 0) ? th->accent2 : th->txt_muted;
+        int ow = 24, ox = rx - ow;
+        gfx_round_rect(g, ox, cy - 7, ow, 13, 3, oc, th->is_light ? 40 : 50, oc, th->is_light ? 170 : 190);
+        gfx_text_vcenter(g, FONT_NUM, 9, ox + ow / 2, cy, "OC", oc, 255, ALIGN_CENTER);
+        rx = ox - 4;
     }
     return rx;
 }
@@ -4178,15 +4187,253 @@ static int draw_sub_corp(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, co
     return draw_corp_cards(g, s, now_ms, th, 72) + 6;
 }
 
+static void draw_oc_status_box(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
+                             const gfx_theme_t *th, int y)
+{
+    char buf[96];
+    int port = s->oc_cn_port > 0 ? s->oc_cn_port : 9999;
+    gfx_glass_card(g, 10, y, 300, 126, 16, 0);
+    gfx_hit_add(g, 10, y, 300, 126, ACT_OPEN_SUB, SUB_OPENCLASH);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 18, "运行状态", th->txt_muted, 250, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 286, y + 18, "管理", th->accent2, 245, ALIGN_RIGHT);
+    gfx_chevron_right(g, 293.0f, (float)(y + 18), 3.2f, th->accent2, 235);
+
+    if (!s->oc_running && !s->oc_configured) {
+        gfx_text_vcenter(g, FONT_UI, 14, 160, y + 54, "未检测到配置文件", th->warn, 255, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 78, "请在 LuCI → 服务 → OpenClash 导入", th->txt_sub, 235, ALIGN_CENTER);
+        snprintf(buf, sizeof(buf), "内核 %s · 面板 :%d", s->oc_core[0] ? s->oc_core : "Mihomo", port);
+        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 101, buf, th->txt_muted, 225, ALIGN_CENTER);
+    } else if (!s->oc_running) {
+        gfx_text_vcenter(g, FONT_UI, 14, 160, y + 54, "OpenClash 服务已停用", th->txt_main, 250, ALIGN_CENTER);
+        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 78, "打开上方开关即可启用代理分流", th->txt_sub, 235, ALIGN_CENTER);
+        snprintf(buf, sizeof(buf), "配置 %s · 面板 :%d", s->oc_config_name[0] ? s->oc_config_name : "--", port);
+        gfx_text_vcenter(g, FONT_UI, 11, 160, y + 101, buf, th->txt_muted, 225, ALIGN_CENTER);
+    } else {
+        gfx_spinner(g, 160.0f, (float)(y + 58), 7.0f, 1.8f, now_ms, th->accent2);
+        gfx_text_vcenter(g, FONT_UI, 12, 160, y + 90, "正在同步节点与策略组...", th->txt_sub, 240, ALIGN_CENTER);
+    }
+}
+
+static void draw_oc_header_card(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
+                                const gfx_theme_t *th, int y, int show_sub_stats)
+{
+    char buf[128], fit[96], v1[24], v2[24];
+    int oc_busy = ms_before(now_ms, s->oc_pend_until);
+    int port = s->oc_cn_port > 0 ? s->oc_cn_port : 9999;
+
+    const char *st_lbl = oc_busy ? (s->oc_running ? "启动中" : "停止中") :
+                         (s->oc_running ? "运行中" : (!s->oc_configured ? "未配置" : "已停用"));
+    gfx_col_t st_col   = oc_busy ? th->accent2 :
+                         (s->oc_running ? th->ok : (!s->oc_configured ? th->warn : th->txt_muted));
+
+    gfx_glass_card(g, 10, y, 300, 112, 16, s->oc_running);
+    int tw = gfx_text_vcenter(g, FONT_UI, 15, 22, y + 22, "OpenClash", th->txt_main, 255, ALIGN_LEFT);
+    int px = 22 + tw + 8;
+    int pw = gfx_text_width(FONT_UI, 10, st_lbl) + 14;
+    if (pw < 44) pw = 44;
+    gfx_round_rect(g, px, y + 13, pw, 18, 9, st_col, th->is_light ? 36 : 48, st_col, th->is_light ? 140 : 155);
+    gfx_text_vcenter(g, FONT_UI, 10, px + pw / 2, y + 22, st_lbl, st_col, 255, ALIGN_CENTER);
+
+    gfx_ios_switch_busy(g, 256, y + 11, 42, 22, s->oc_running, oc_busy, now_ms);
+    gfx_hit_add(g, 232, y, 78, 44, ACT_OC_TOGGLE, 0);
+
+    if (show_sub_stats && s->oc_running) {
+        fmt_corp_bytes(s->oc_rx_bytes, v1, sizeof(v1));
+        fmt_corp_bytes(s->oc_tx_bytes, v2, sizeof(v2));
+        snprintf(buf, sizeof(buf), "%s · %d 连接 · ↓%s ↑%s",
+                 s->oc_config_name[0] ? s->oc_config_name : "运行配置",
+                 s->oc_conn_cnt, v1, v2);
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 11, 276);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 49, fit, th->txt_sub, 240, ALIGN_LEFT);
+    } else {
+        const char *enm = s->oc_en_mode[0] ? s->oc_en_mode : "fake-ip";
+        if (s->oc_config_name[0])
+            snprintf(buf, sizeof(buf), "%s · %s", s->oc_config_name, enm);
+        else
+            snprintf(buf, sizeof(buf), "未上传配置 · %s", enm);
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 11, 184);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 49, fit, th->txt_sub, 240, ALIGN_LEFT);
+
+        if (s->oc_core[0])
+            snprintf(buf, sizeof(buf), "%s :%d", s->oc_core, port);
+        else
+            snprintf(buf, sizeof(buf), ":%d", port);
+        gfx_text_vcenter(g, FONT_NUM, 11, 298, y + 49, buf, th->txt_muted, 240, ALIGN_RIGHT);
+    }
+
+    static const char *const om[3] = { "rule", "global", "direct" };
+    static const char *const oml[3] = { "规则分流", "全局代理", "全局直连" };
+    gfx_col_t idle_bg = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
+    int idle_a  = th->is_light ? 14 : 22;
+    int idle_ba = th->is_light ? 26 : 30;
+    for (int i = 0; i < 3; i++) {
+        int bx = 20 + i * 95;
+        int on = !strcmp(s->oc_mode, om[i]);
+        gfx_round_rect(g, bx, y + 72, 88, 28, 9,
+                       on ? RGB(59, 130, 246) : idle_bg, on ? 230 : idle_a,
+                       on ? RGB(96, 165, 250) : idle_bg, on ? 95 : idle_ba);
+        gfx_text_vcenter(g, FONT_UI, 11, bx + 44, y + 86, oml[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 70, 88, 32, ACT_OC_MODE, i);
+    }
+}
+
+static void draw_page_openclash(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[96], v1[64], v2[24];
+    int y = 34;
+    int port = s->oc_cn_port > 0 ? s->oc_cn_port : 9999;
+    int test_busy = ms_before(now_ms, s->oc_test_pend_until);
+    int ref_busy  = ms_before(now_ms, s->oc_refresh_pend_until);
+
+    /* Card 1: Status, Toggle, Config Info & Mode Switch (h=112) */
+    draw_oc_header_card(g, s, now_ms, th, y, 0);
+    y += 122;
+
+    /* Row 2: Active Node & Live Proxy Dual Cards (h=90) */
+    gfx_glass_card(g, 10, y, 146, 90, 16, s->oc_running);
+    gfx_hit_add(g, 10, y, 146, 90, ACT_OPEN_SUB, SUB_OPENCLASH);
+    utf8_fit_px(v1, sizeof(v1), s->oc_group[0] ? s->oc_group : "策略组", FONT_UI, 12, 108);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 19, v1, th->txt_muted, 250, ALIGN_LEFT);
+    gfx_chevron_right(g, 142.0f, (float)(y + 19), 3.2f, th->txt_muted, 220);
+
+    if (s->oc_running) {
+        utf8_fit_px(v1, sizeof(v1), s->oc_now[0] ? s->oc_now : "自动选择", FONT_UI, 15, 124);
+        gfx_text_vcenter(g, FONT_UI, 15, 22, y + 50, v1, th->txt_main, 255, ALIGN_LEFT);
+        if (s->oc_now_delay > 0) {
+            snprintf(buf, sizeof(buf), "%d ms", s->oc_now_delay);
+            gfx_col_t dc = s->oc_now_delay < 150 ? th->ok : (s->oc_now_delay < 350 ? th->warn : th->bad);
+            gfx_text_vcenter(g, FONT_NUM, 11, 22, y + 73, buf, dc, 255, ALIGN_LEFT);
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 11, 22, y + 73, "未测延迟", th->txt_muted, 230, ALIGN_LEFT);
+        }
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 15, 22, y + 50, "未运行", th->txt_muted, 240, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 73, "点击查看详情", th->txt_muted, 225, ALIGN_LEFT);
+    }
+
+    gfx_glass_card(g, 164, y, 146, 90, 16, s->oc_running && s->oc_conn_cnt > 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 176, y + 19, "实时代理", th->txt_muted, 250, ALIGN_LEFT);
+    gfx_disc(g, 296.0f, (float)(y + 19), 3.4f, s->oc_running ? th->ok : th->txt_muted, 245);
+    if (s->oc_running) {
+        snprintf(v1, sizeof(v1), "%d", s->oc_conn_cnt);
+        gfx_val_unit(g, 176, y + 52, v1, 24, th->txt_main, 4, "连接", 11, th->txt_muted, ALIGN_LEFT);
+        if (s->oc_rx_bytes + s->oc_tx_bytes > 0) {
+            fmt_corp_bytes(s->oc_rx_bytes, v1, sizeof(v1));
+            fmt_corp_bytes(s->oc_tx_bytes, v2, sizeof(v2));
+            snprintf(buf, sizeof(buf), "↓%s ↑%s", v1, v2);
+            gfx_text_vcenter(g, FONT_NUM, 11, 176, y + 73, buf, th->txt_muted, 235, ALIGN_LEFT);
+        } else if (s->oc_mem_mb > 0) {
+            snprintf(buf, sizeof(buf), "内存 %d MB", s->oc_mem_mb);
+            gfx_text_vcenter(g, FONT_UI, 11, 176, y + 73, buf, th->txt_muted, 235, ALIGN_LEFT);
+        } else {
+            snprintf(buf, sizeof(buf), "面板 :%d", port);
+            gfx_text_vcenter(g, FONT_NUM, 11, 176, y + 73, buf, th->txt_muted, 235, ALIGN_LEFT);
+        }
+    } else {
+        gfx_text_vcenter(g, FONT_NUM, 20, 176, y + 50, "--", th->txt_muted, 220, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "面板 :%d", port);
+        gfx_text_vcenter(g, FONT_NUM, 11, 176, y + 73, buf, th->txt_muted, 225, ALIGN_LEFT);
+    }
+    y += 100;
+
+    /* Card 3: Quick Nodes (3 rows) or Clean Status Box (h=126) */
+    if (s->oc_running && s->oc_node_n > 0) {
+        gfx_glass_card(g, 10, y, 300, 126, 16, 0);
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 18, "快捷节点", th->txt_muted, 250, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "全部 %d", s->oc_node_n);
+        gfx_text_vcenter(g, FONT_UI, 11, 286, y + 18, buf, th->accent2, 245, ALIGN_RIGHT);
+        gfx_chevron_right(g, 293.0f, (float)(y + 18), 3.2f, th->accent2, 235);
+        gfx_hit_add(g, 10, y, 300, 30, ACT_OPEN_SUB, SUB_OPENCLASH);
+
+        int pick[3] = { -1, -1, -1 };
+        int pick_n = 0;
+        for (int i = 0; i < s->oc_node_n; i++) {
+            if (s->oc_now[0] && !strcmp(s->oc_now, s->oc_nodes[i])) {
+                pick[pick_n++] = i;
+                break;
+            }
+        }
+        while (pick_n < 3 && pick_n < s->oc_node_n) {
+            int best = -1, best_d = 999999;
+            for (int i = 0; i < s->oc_node_n; i++) {
+                int used = 0;
+                for (int k = 0; k < pick_n; k++) if (pick[k] == i) { used = 1; break; }
+                if (used) continue;
+                if (s->oc_delays[i] > 0 && s->oc_delays[i] < best_d) {
+                    best = i;
+                    best_d = s->oc_delays[i];
+                }
+            }
+            if (best < 0) {
+                for (int i = 0; i < s->oc_node_n; i++) {
+                    int used = 0;
+                    for (int k = 0; k < pick_n; k++) if (pick[k] == i) { used = 1; break; }
+                    if (!used) { best = i; break; }
+                }
+            }
+            if (best < 0) break;
+            pick[pick_n++] = best;
+        }
+
+        gfx_col_t tile_bg = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
+        int tile_a  = th->is_light ? 12 : 16;
+        int tile_ba = th->is_light ? 22 : 24;
+        for (int k = 0; k < pick_n; k++) {
+            int idx = pick[k];
+            int ry = y + 30 + k * 30;
+            int sel = s->oc_now[0] && !strcmp(s->oc_now, s->oc_nodes[idx]);
+            gfx_round_rect(g, 20, ry, 280, 27, 9,
+                           sel ? RGB(59, 130, 246) : tile_bg,
+                           sel ? (th->is_light ? 30 : 44) : tile_a,
+                           sel ? RGB(96, 165, 250) : tile_bg,
+                           sel ? 120 : tile_ba);
+            gfx_disc(g, 33.0f, (float)(ry + 13), 3.0f, sel ? th->accent2 : th->txt_muted, sel ? 255 : 95);
+            utf8_fit_px(buf, sizeof(buf), s->oc_nodes[idx], FONT_UI, 12, 184);
+            gfx_text_vcenter(g, FONT_UI, 12, 43, ry + 13, buf, th->txt_main, sel ? 255 : 235, ALIGN_LEFT);
+            if (s->oc_delays[idx] > 0) {
+                snprintf(buf, sizeof(buf), "%d ms", s->oc_delays[idx]);
+                gfx_col_t dc = s->oc_delays[idx] < 150 ? th->ok : (s->oc_delays[idx] < 350 ? th->warn : th->bad);
+                gfx_text_vcenter(g, FONT_NUM, 11, 290, ry + 13, buf, dc, 255, ALIGN_RIGHT);
+            } else {
+                gfx_text_vcenter(g, FONT_NUM, 11, 290, ry + 13, "--", th->txt_muted, 195, ALIGN_RIGHT);
+            }
+            gfx_hit_add(g, 20, ry, 280, 27, ACT_OC_NODE, idx);
+        }
+    } else {
+        draw_oc_status_box(g, s, now_ms, th, y);
+    }
+    y += 136;
+
+    /* Row 4: Single 2-Button Action Row (h=48) */
+    int has_nodes = (s->oc_running && s->oc_node_n > 0);
+    const char *blbl[2] = { "测延迟", has_nodes ? "全部节点" : "刷新状态" };
+    int bact[2] = { ACT_OC_TEST, has_nodes ? ACT_OPEN_SUB : ACT_OC_REFRESH };
+    int bprm[2] = { 0, has_nodes ? SUB_OPENCLASH : 0 };
+    int bbusy[2] = { test_busy, has_nodes ? 0 : ref_busy };
+    for (int i = 0; i < 2; i++) {
+        int bx = i ? 164 : 10;
+        gfx_glass_card(g, bx, y, 146, 48, 14, bbusy[i]);
+        if (bbusy[i]) {
+            gfx_spinner(g, (float)(bx + 32), (float)(y + 24), 5.0f, 1.6f, now_ms, th->accent2);
+            gfx_text_vcenter(g, FONT_UI, 13, bx + 80, y + 24, blbl[i], th->accent2, 255, ALIGN_CENTER);
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 13, bx + 73, y + 24, blbl[i], th->txt_main, 250, ALIGN_CENTER);
+        }
+        gfx_hit_add(g, bx, y, 146, 48, bact[i], bprm[i]);
+    }
+}
+
 static void draw_main_page(gfx_ctx_t *g, int page, const u60_state_t *s, const ui_nav_t *nv,
                            uint32_t now_ms, const gfx_theme_t *th)
 {
-    /* Main Carousel Order (NUM_PAGES = 4): 0=网络, 1=首页 (Default Center), 2=WiFi, 3=私网 */
+    /* Main Carousel Order (NUM_PAGES = 5): 0=网络, 1=首页 (Default Center), 2=WiFi, 3=私网, 4=OpenClash */
     switch (page) {
     case 0: draw_page_network(g, s, nv, now_ms, th); break;
     case 1: draw_page_home(g, s, th); break;
     case 2: draw_page_wifi(g, s, nv, now_ms, th); break;
-    default: draw_page_corp(g, s, now_ms, th); break;
+    case 3: draw_page_corp(g, s, now_ms, th); break;
+    default: draw_page_openclash(g, s, now_ms, th); break;
     }
 }
 
@@ -4862,37 +5109,37 @@ static int draw_sub_netctl(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, 
 
 static int draw_sub_openclash(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
 {
-    char buf[96];
+    char buf[96], v1[48];
     int y = 72;
-    int oc_busy = ms_before(now_ms, s->oc_pend_until);
 
-    gfx_glass_card(g, 10, y, 300, 82, 16, s->oc_running);
-    gfx_text_vcenter(g, FONT_UI, 14, 22, y + 22, "OpenClash", th->txt_main, 255, ALIGN_LEFT);
-    if (oc_busy) {
-        gfx_text_vcenter(g, FONT_UI, 11, 248, y + 22,
-                         s->oc_running ? "启动中..." : "停止中...", RGB(118, 182, 255), 245, ALIGN_RIGHT);
-    }
-    gfx_ios_switch_busy(g, 256, y + 11, 42, 22, s->oc_running, oc_busy, now_ms);
-    gfx_hit_add(g, 235, y + 6, 72, 34, ACT_OC_TOGGLE, 0);
+    draw_oc_header_card(g, s, now_ms, th, y, 1);
+    y += 122;
 
-    static const char *const om[3] = { "rule", "global", "direct" };
-    static const char *const oml[3] = { "规则分流", "全局代理", "全局直连" };
-    for (int i = 0; i < 3; i++) {
-        int bx = 20 + i * 95;
-        int on = !strcmp(s->oc_mode, om[i]);
-        gfx_round_rect(g, bx, y + 44, 88, 26, 9,
-                       on ? RGB(59, 130, 246) : RGB(255, 255, 255), on ? 225 : 22,
-                       RGB(255, 255, 255), 30);
-        gfx_text_vcenter(g, FONT_UI, 11, bx + 44, y + 57, oml[i],
-                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
-        gfx_hit_add(g, bx, y + 42, 88, 30, ACT_OC_MODE, i);
+    if (s->oc_running && s->oc_group_n > 1) {
+        int cur_gi = 0;
+        for (int i = 0; i < s->oc_group_n; i++) {
+            if (!strcmp(s->oc_group, s->oc_groups[i])) { cur_gi = i; break; }
+        }
+        gfx_glass_card(g, 10, y, 300, 36, 12, 0);
+        snprintf(buf, sizeof(buf), "策略组：%s (%d/%d)",
+                 s->oc_group[0] ? s->oc_group : s->oc_groups[0], cur_gi + 1, s->oc_group_n);
+        utf8_fit_px(v1, sizeof(v1), buf, FONT_UI, 12, 224);
+        gfx_text_vcenter(g, FONT_UI, 12, 22, y + 18, v1, th->txt_main, 245, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 286, y + 18, "切换", th->accent2, 245, ALIGN_RIGHT);
+        gfx_chevron_right(g, 293.0f, (float)(y + 18), 3.2f, th->accent2, 235);
+        gfx_hit_add(g, 10, y, 300, 36, ACT_OC_GROUP, 0);
+        y += 44;
     }
-    y += 92;
+
+    if (!s->oc_running || s->oc_node_n == 0) {
+        draw_oc_status_box(g, s, now_ms, th, y);
+        return y + 140;
+    }
 
     for (int i = 0; i < s->oc_node_n; i++) {
         int sel = !strcmp(s->oc_now, s->oc_nodes[i]);
         gfx_glass_card(g, 10, y, 300, 44, 12, sel);
-        gfx_disc(g, 24.0f, (float)(y + 22), 3.5f, sel ? RGB(96, 165, 250) : th->txt_muted, sel ? 255 : 80);
+        gfx_disc(g, 24.0f, (float)(y + 22), 3.5f, sel ? th->accent2 : th->txt_muted, sel ? 255 : 85);
         utf8_fit_px(buf, sizeof(buf), s->oc_nodes[i], FONT_UI, 13, 206);
         gfx_text_vcenter(g, FONT_UI, 13, 36, y + 22, buf, th->txt_main, 255, ALIGN_LEFT);
         if (s->oc_delays[i] > 0) {
@@ -6813,7 +7060,7 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         else if (param == SUB_NETMODE)
             nv->plmn_manual_tab = (!strcmp(s->net_sel_mode, "manual") || s->plmn_scanning ||
                                    ms_before(now_ms, s->plmn_scan_pend_until) || s->plmn_n > 0) ? 1 : 0;
-        else if (param == SUB_OPENCLASH || param == SUB_TOOLS) state_request_oc_refresh();
+        else if (param == SUB_TOOLS) state_request_oc_refresh();
         if (param == SUB_TOOLS) state_request_corp_refresh(NULL, now_ms);
         if (param == SUB_SMS || param == SUB_TOOLS) state_request_sms_refresh();
         if (param == SUB_IPCHECK && !s->ipchk_loading &&
@@ -7268,8 +7515,12 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         break;
     }
     case ACT_OC_TOGGLE:
-        state_act_oc_toggle(s, !s->oc_running, now_ms);
-        show_toast(nv, s->oc_running ? "正在启动 OpenClash..." : "正在停止 OpenClash...", now_ms);
+        if (!s->oc_running && !s->oc_configured) {
+            show_toast(nv, "未检测到配置文件，请先在后台导入", now_ms);
+        } else {
+            state_act_oc_toggle(s, !s->oc_running, now_ms);
+            show_toast(nv, s->oc_running ? "正在启动 OpenClash..." : "正在停止 OpenClash...", now_ms);
+        }
         break;
     case ACT_OC_MODE: {
         static const char *const om[3] = { "rule", "global", "direct" };
@@ -7283,8 +7534,27 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         }
         break;
     case ACT_OC_TEST:
-        state_act_oc_test_delays(s);
-        show_toast(nv, "正在测试节点延迟...", now_ms);
+        if (!s->oc_running) {
+            show_toast(nv, "请先启动 OpenClash", now_ms);
+        } else {
+            state_act_oc_test_delays(s, now_ms);
+            show_toast(nv, "正在测试节点延迟...", now_ms);
+        }
+        break;
+    case ACT_OC_REFRESH:
+        state_request_oc_refresh_ui(s, now_ms);
+        show_toast(nv, "正在刷新 OpenClash 状态...", now_ms);
+        break;
+    case ACT_OC_GROUP:
+        if (s->oc_group_n > 1) {
+            int cur_gi = 0;
+            for (int i = 0; i < s->oc_group_n; i++) {
+                if (!strcmp(s->oc_group, s->oc_groups[i])) { cur_gi = i; break; }
+            }
+            const char *next_g = s->oc_groups[(cur_gi + 1) % s->oc_group_n];
+            state_act_oc_group(s, next_g, now_ms);
+            show_toast(nv, "已切换策略组", now_ms);
+        }
         break;
     case ACT_CORP_TOGGLE:
         state_act_corp_toggle(s, !s->corp_wg_up, now_ms);
@@ -8152,6 +8422,9 @@ int main(int argc, char **argv)
                 int corp_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
                                        ((nv.page == 3 && nv.subpage == SUB_NONE) || nv.subpage == SUB_CORP);
                 state_corp_tick(&st, corp_view_active, 1, now);
+                int oc_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
+                                     ((nv.page == 4 && nv.subpage == SUB_NONE) || nv.subpage == SUB_OPENCLASH);
+                state_oc_tick(&st, oc_view_active, 1, now);
             }
             if (nv.toast[0] && !ms_before(now, nv.toast_until)) {
                 nv.toast[0] = 0;
