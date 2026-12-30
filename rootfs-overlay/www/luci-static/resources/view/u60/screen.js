@@ -1889,15 +1889,15 @@ return view.extend({
 				E('div', { 'style': 'flex:1;min-width:260px;display:flex;flex-direction:column;gap:8px;' }, [
 					E('h3', { 'style': 'margin:0;padding:0;background:transparent;border:none;border-radius:0;box-shadow:none;' }, [ '移动端 Web 控制台 (/u60/)' ]),
 					E('p', { 'style': 'margin:0;font-size:13px;opacity:0.82;line-height:1.6;' }, [
-						'适配手机浏览器与 PWA 主屏幕全屏模式的随身控制台。支持实时流量与射频指标、邻区扫描与锁小区、Wi-Fi 7 频段与扫码分享、语音通话与留言收听、短信收发回复以及机身屏幕主题切换。'
+						'手机端快速查看 5G 状态、Wi-Fi、短信与系统设置，支持添加到主屏幕。'
 					]),
 					E('div', { 'style': 'margin-top:6px;display:flex;gap:10px;flex-wrap:wrap;' }, [
 						E('a', {
 							'class': 'cbi-button cbi-button-action',
 							'href': '/u60/',
 							'target': '_blank',
-							'style': 'text-decoration:none;font-weight:700;'
-						}, [ '在新标签页打开 /u60/' ])
+							'style': 'text-decoration:none;font-weight:600;border-radius:calc(var(--radius-base, 0.5rem) * 1.25);'
+						}, [ '打开 /u60/' ])
 					])
 				]),
 				E('div', { 'style': 'display:flex;flex-direction:column;align-items:center;gap:6px;' }, [

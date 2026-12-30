@@ -1,0 +1,79 @@
+/* Aurora theme integration for OpenClash (0.48+) */
+.oc,
+html[data-darkmode="true"] .oc,
+html[data-oc-theme] .oc,
+html[data-darkmode="true"][data-oc-theme] .oc {
+	--bg-white: var(--surface) !important;
+	--bg-light: var(--surface-sunken) !important;
+	--bg-gray: var(--surface-sunken) !important;
+	--text-primary: var(--text) !important;
+	--text-secondary: var(--text-muted) !important;
+	--text-title: var(--text) !important;
+	--border-color: var(--hairline) !important;
+	--border-light: var(--hairline) !important;
+	--hover-bg: var(--hover-faint) !important;
+	--primary-color: var(--brand) !important;
+	--btn-primary-hover: var(--brand-hover) !important;
+	--text-on-primary: var(--on-brand) !important;
+	--success-color: var(--success) !important;
+	--error-color: var(--danger) !important;
+	--tip-color: var(--warning) !important;
+	--announcement-end: var(--brand-subtle) !important;
+	--primary-a5: color-mix(in srgb, var(--brand) 6%, transparent) !important;
+	--primary-a10: color-mix(in srgb, var(--brand) 12%, transparent) !important;
+	--primary-a20: color-mix(in srgb, var(--brand) 22%, transparent) !important;
+	--primary-a30: color-mix(in srgb, var(--brand) 32%, transparent) !important;
+	--shadow-sm: none !important;
+	--shadow-md: var(--app-shadow-sm) !important;
+}
+
+/* Remove duplicate outer .cbi-section frame around OpenClash dashboard */
+[data-page="admin-services-openclash-client"] .cbi-section:has(.main-cards-container) {
+	background: transparent;
+	border: none;
+	box-shadow: none;
+	padding: 0;
+}
+
+/* Calm down the announcement banner */
+html .oc .announcement-banner,
+html[data-darkmode="true"] .oc .announcement-banner {
+	background: var(--surface) !important;
+	border: 1px solid var(--hairline) !important;
+	color: var(--text) !important;
+	box-shadow: none !important;
+}
+
+html .oc .announcement-banner::before,
+html[data-darkmode="true"] .oc .announcement-banner::before {
+	background: transparent !important;
+}
+
+.oc #megaphone {
+	color: var(--brand) !important;
+}
+
+/* Clean layered surface hierarchy instead of muddy gray sub-cards */
+.oc .main-card {
+	background: var(--surface) !important;
+	border: 1px solid var(--hairline) !important;
+	box-shadow: var(--app-shadow-sm) !important;
+}
+
+.oc .sub-card {
+	background: var(--surface-sunken) !important;
+	border: 1px solid var(--hairline) !important;
+}
+
+/* Avoid collision between OpenClash floating buttons and Aurora floating toolbar */
+.oc .oc-float-stack,
+.oc .oc-usage-help-float {
+	right: 76px !important;
+	bottom: 16px !important;
+}
+
+/* Allow OpenClash settings tabs to wrap instead of clipping right side */
+[data-page^="admin-services-openclash"] .cbi-tabmenu {
+	flex-wrap: wrap !important;
+	row-gap: 4px;
+}

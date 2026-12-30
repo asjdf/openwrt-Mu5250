@@ -1,0 +1,158 @@
+/* Aurora theme unification & visual cleanup across all ZTE U60 Pro LuCI views */
+:root {
+	--text-color-high: var(--text);
+	--text-color-medium: var(--text-muted);
+	--background-color-high: var(--surface);
+	--surface-raised: var(--surface);
+	--surface-color: var(--surface);
+	--surface-muted: var(--surface-sunken);
+	--section-shadow: var(--app-shadow-sm);
+}
+
+.ukm-wrap,
+.u60-ns-wrap,
+.u60-lk-body,
+.u60-eu-body {
+	min-width: 0;
+	max-width: 100%;
+	box-sizing: border-box;
+	color: var(--text);
+}
+
+/* Align kmods.js active controls even if browser caches older JS */
+.ukm-tab.is-active,
+.ukm-btn-primary {
+	background: var(--brand) !important;
+	border-color: var(--brand) !important;
+	color: var(--on-brand) !important;
+	box-shadow: none !important;
+}
+
+.ukm-btn-primary:hover:not(:disabled) {
+	background: var(--brand-hover) !important;
+	border-color: var(--brand-hover) !important;
+}
+
+.ukm-badge {
+	border-radius: 6px !important;
+}
+
+/* Align tools.js and voice.js custom palettes (beat runtime-injected <style>) */
+html body #u60-tools-app,
+html body #u60-tools-app.ut-dark {
+	--ut-bg: var(--bg) !important;
+	--ut-card: var(--surface) !important;
+	--ut-card-sub: var(--surface-sunken) !important;
+	--ut-border: var(--hairline) !important;
+	--ut-border-strong: var(--hairline) !important;
+	--ut-text: var(--text) !important;
+	--ut-muted: var(--text-muted) !important;
+	--ut-subtle: var(--text-subtle) !important;
+	--ut-hover: var(--hover-faint) !important;
+	--ut-tint-bg: var(--brand-subtle) !important;
+	--ut-tint-border: var(--brand) !important;
+	--ut-primary: var(--brand) !important;
+	--ut-primary-hover: var(--brand-hover) !important;
+	--ut-green: var(--success) !important;
+	--ut-red: var(--danger) !important;
+	--ut-amber: var(--warning) !important;
+	--ut-shadow: var(--app-shadow-sm) !important;
+}
+
+html body #u60-voice-app,
+html body #u60-voice-app.uv-dark {
+	--uv-bg: var(--bg) !important;
+	--uv-card: var(--surface) !important;
+	--uv-card-sub: var(--surface-sunken) !important;
+	--uv-border: var(--hairline) !important;
+	--uv-border-strong: var(--hairline) !important;
+	--uv-text: var(--text) !important;
+	--uv-muted: var(--text-muted) !important;
+	--uv-subtle: var(--text-subtle) !important;
+	--uv-key-bg: var(--surface-sunken) !important;
+	--uv-key-hover: var(--hover-faint) !important;
+	--uv-tint-bg: var(--brand-subtle) !important;
+	--uv-tint-border: var(--brand) !important;
+	--uv-meter-track: var(--hairline) !important;
+	--uv-primary: var(--brand) !important;
+	--uv-primary-hover: var(--brand-hover) !important;
+	--uv-primary-soft: var(--brand-subtle) !important;
+	--uv-green: var(--success) !important;
+	--uv-red: var(--danger) !important;
+	--uv-amber: var(--warning) !important;
+	--uv-shadow: var(--app-shadow-sm) !important;
+}
+
+.uv-meter-fill {
+	background: var(--brand) !important;
+}
+
+/* Strip purple/indigo gradients & glow shadows across U60 custom views */
+.u60-ns-top,
+.u60-lk-hero,
+.u60-eu-hero {
+	background-color: var(--surface) !important;
+	background-image: none !important;
+	border-color: var(--hairline) !important;
+	box-shadow: var(--app-shadow-sm) !important;
+}
+
+.u60-sim-card.is-active,
+.u60-mode-card.is-active,
+.u60-eu-prof.is-enabled,
+.u60-eu-trust-card.is-active {
+	background-image: none !important;
+	background-color: var(--brand-subtle) !important;
+	border-color: var(--brand) !important;
+	box-shadow: none !important;
+}
+
+.u60-band-pill.is-on,
+.u60-carrier-chip.is-active,
+.u60-eu-pill.is-primary,
+.u60-ns-seg button.active,
+.u60-ns-view-tab.active,
+[data-page="admin-modem-locks"] span[style*="background:#2563eb"] {
+	background: var(--brand) !important;
+	border-color: var(--brand) !important;
+	color: var(--on-brand) !important;
+	box-shadow: none !important;
+}
+
+.u60-band-pill.is-camped.is-on {
+	background: var(--success) !important;
+	border-color: var(--success) !important;
+	box-shadow: none !important;
+}
+
+.u60-band-pill,
+.u60-eu-pill,
+.u60-carrier-chip,
+.u60-eu-badge,
+[data-page="admin-modem-locks"] span[style*="border-radius:999px"] {
+	border-radius: 6px !important;
+}
+
+/* Modem overview inline hero/QCI/AMBR tinted cards */
+[data-page="admin-modem-overview"] #view div[style*="linear-gradient"],
+[data-page="admin-modem-overview"] #view div[style*="rgba(79,70,229"],
+[data-page="admin-modem-overview"] #view div[style*="rgba(16,185,129,0.08)"],
+[data-page="admin-modem-overview"] #view div[style*="rgba(59,130,246,0.08)"] {
+	background-color: var(--surface) !important;
+	background-image: none !important;
+	border-color: var(--hairline) !important;
+	box-shadow: var(--app-shadow-sm) !important;
+}
+
+/* Clean rounded buttons for U60 custom action links */
+[data-page^="admin-modem"] .cbi-button-action,
+[data-page^="admin-modem"] .cbi-button-save {
+	border-radius: calc(var(--radius-base, 0.5rem) * 1.25);
+}
+
+/* Avoid jarring indigo badge inside Wi-Fi view */
+[data-page="admin-network-u60wifi"] span[style*="background:#4f46e5"] {
+	background: var(--brand) !important;
+	color: var(--on-brand) !important;
+	border-radius: 6px !important;
+}
