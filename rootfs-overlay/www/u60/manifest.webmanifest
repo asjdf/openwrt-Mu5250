@@ -6,8 +6,8 @@
   "scope": "/u60/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#0b101c",
-  "theme_color": "#0b101c",
+  "background_color": "#05070e",
+  "theme_color": "#05070e",
   "icons": [
     {
       "src": "/u60/icon.svg",
