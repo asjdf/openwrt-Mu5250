@@ -371,6 +371,10 @@ tune_runtime() {
 	TC_CMD=""
 	if command -v tc >/dev/null 2>&1; then
 		TC_CMD="tc"
+	elif [ -x /proc/1/root/usr/libexec/tc-tiny ]; then
+		TC_CMD="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/libexec/tc-tiny"
+	elif [ -x /proc/1/root/usr/libexec/tc-full ]; then
+		TC_CMD="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/libexec/tc-full"
 	elif [ -x /proc/1/root/usr/sbin/tc ]; then
 		TC_CMD="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/tc"
 	fi
@@ -380,9 +384,12 @@ tune_runtime() {
 		done
 		if [ -d /sys/class/net/rmnet_data0 ]; then
 			if [ -d /sys/class/net/rmnet_data0/queues/tx-1 ]; then
-				if $TC_CMD qdisc show dev rmnet_data0 2>/dev/null | grep -q "pfifo_fast"; then
-					$TC_CMD qdisc del dev rmnet_data0 root 2>/dev/null || :
-					$TC_CMD qdisc add dev rmnet_data0 root mq 2>/dev/null || :
+				if $TC_CMD qdisc show dev rmnet_data0 2>/dev/null | grep -qE "qdisc (pfifo_fast|mq 0:)"; then
+					$TC_CMD qdisc replace dev rmnet_data0 root handle 1: mq 2>/dev/null || :
+				fi
+				if [ "$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || :)" = "fq_codel" ]; then
+					$TC_CMD qdisc replace dev rmnet_data0 parent 1:1 fq_codel target 5ms interval 50ms quantum 1500 flows 1024 memory_limit 4Mb ecn 2>/dev/null || \
+						$TC_CMD qdisc replace dev rmnet_data0 parent 1:1 fq_codel target 5ms interval 50ms 2>/dev/null || :
 				fi
 			else
 				$TC_CMD qdisc replace dev rmnet_data0 root fq_codel target 5ms interval 50ms quantum 1514 flows 1024 memory_limit 4Mb ecn 2>/dev/null || \
