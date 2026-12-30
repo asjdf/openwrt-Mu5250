@@ -27,6 +27,7 @@
 #define NBR_LEASE    "/tmp/u60-nbr-active"
 #define SMS_CACHE    "/tmp/u60-scr-sms.json"
 #define OC_CACHE     "/tmp/u60-scr-oc.json"
+#define CORP_CACHE   "/tmp/u60-scr-corp.json"
 #define IPCHK_PATH   "/tmp/u60-ipcheck.json"
 #define IPCHK_DONE   "/tmp/u60-ipcheck-done"
 #define LATENCY_PATH "/tmp/u60-latency.json"
@@ -68,6 +69,14 @@ static int      g_bk_auto_sms = 0;
 static int      g_bk_auto_mc = 0;
 static int      g_saved_wf_mask = 2; /* bit0=2.4G, bit1=5G, bit2=6G; default 5G */
 static uint32_t g_last_nbr_poll_ms = 0;
+static uint32_t g_last_corp_poll_ms  = 0;
+static uint32_t g_last_corp_probe_ms = 0;
+static uint32_t g_corp_probe_cmd_ms  = 0;
+static int      g_prev_corp_active   = 0;
+static ino_t    g_corp_ino  = 0;
+static time_t   g_corp_sec  = 0;
+static long     g_corp_nsec = -1;
+static off_t    g_corp_size = -1;
 static uint32_t g_last_nbr_lease_ms = 0;
 static uint32_t g_nbr_left_ms = 0;
 static int      g_nbr_requested = 0;
@@ -348,6 +357,10 @@ void state_init(u60_state_t *s)
     s->dt2w = 1;
     s->unit_mb_s = 0;
     s->show_bat_pct = 1;
+    s->corp_handshake_age = -1;
+    s->corp_rtt_peer_ms = -2;
+    s->corp_rtt_core_ms = -2;
+    s->corp_rtt_lan_ms = -2;
 
     load_prefs_file(s);
     sync_hw_dt2w(s->dt2w);
@@ -386,6 +399,9 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->rev_chg_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_mode_pend_until)) return 1;
+    if (ms_before(now_ms, s->corp_pend_until)) return 1;
+    if (ms_before(now_ms, s->corp_probe_pend_until)) return 1;
+    if (ms_before(now_ms, s->corp_refresh_pend_until)) return 1;
     if (ms_before(now_ms, s->st_cfg_pend_until)) return 1;
     if (s->st_running && s->st_phase <= 1) return 1;
     if (ms_before(now_ms, s->traf_pend_until)) return 1;
@@ -709,6 +725,64 @@ static int is_bs_worker_alive(void)
     return (strstr(lnk, "better-speedtest") != NULL);
 }
 
+static uint64_t json_get_u64(const char *obj, const char *key, uint64_t def)
+{
+    char v[32];
+    if (!json_get(obj, key, v, sizeof(v)) || !v[0]) return def;
+    char *e = NULL;
+    unsigned long long x = strtoull(v, &e, 10);
+    return (e != v) ? (uint64_t)x : def;
+}
+
+static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
+{
+    static char buf[4096];
+    if (read_file_buf(CORP_CACHE, buf, sizeof(buf)) <= 10) return;
+
+    s->corp_configured = (int)json_get_int(buf, "configured", s->corp_configured);
+    int new_wg = (int)json_get_int(buf, "wg_up", s->corp_wg_up);
+    int new_bird = (int)json_get_int(buf, "bird_up", s->corp_bird_up);
+    if (ms_before(now_ms, s->corp_pend_until) && new_wg != s->corp_pend_val) {
+        /* Keep optimistic state until backend settles or deadline expires */
+    } else {
+        s->corp_wg_up = new_wg;
+        s->corp_bird_up = new_bird;
+        s->corp_pend_until = 0;
+    }
+
+    json_get(buf, "router_id", s->corp_router_id, sizeof(s->corp_router_id));
+    json_get(buf, "local_ip", s->corp_local_ip, sizeof(s->corp_local_ip));
+    json_get(buf, "peer_ip", s->corp_peer_ip, sizeof(s->corp_peer_ip));
+    json_get(buf, "endpoint", s->corp_endpoint, sizeof(s->corp_endpoint));
+    json_get(buf, "lan_target", s->corp_lan_target, sizeof(s->corp_lan_target));
+    s->corp_handshake_age = (int)json_get_int(buf, "handshake_age", -1);
+    s->corp_rx_bytes = json_get_u64(buf, "rx_bytes", 0);
+    s->corp_tx_bytes = json_get_u64(buf, "tx_bytes", 0);
+    json_get(buf, "ospf_state", s->corp_ospf_state, sizeof(s->corp_ospf_state));
+    json_get(buf, "ospf_nbr", s->corp_ospf_nbr, sizeof(s->corp_ospf_nbr));
+    json_get(buf, "bgp_state", s->corp_bgp_state, sizeof(s->corp_bgp_state));
+    json_get(buf, "bgp_nbr", s->corp_bgp_nbr, sizeof(s->corp_bgp_nbr));
+    json_get(buf, "bgp_asn", s->corp_bgp_asn, sizeof(s->corp_bgp_asn));
+    s->corp_bgp_imported = (int)json_get_int(buf, "bgp_imported", 0);
+    s->corp_bgp_preferred = (int)json_get_int(buf, "bgp_preferred", 0);
+    s->corp_kernel_routes = (int)json_get_int(buf, "kernel_routes", 0);
+    s->corp_snat_pkts = json_get_u64(buf, "snat_pkts", 0);
+    json_get(buf, "snat_ip", s->corp_snat_ip, sizeof(s->corp_snat_ip));
+    s->corp_rtt_peer_ms = (int)json_get_int(buf, "rtt_peer_ms", -2);
+    s->corp_rtt_core_ms = (int)json_get_int(buf, "rtt_core_ms", -2);
+    long prev_probe_ts = s->corp_probe_ts;
+    s->corp_rtt_lan_ms = (int)json_get_int(buf, "rtt_lan_ms", -2);
+    s->corp_probe_ts = (long)json_get_int(buf, "probe_ts", 0);
+    s->corp_ts = (long)json_get_int(buf, "ts", 0);
+
+    if (!s->corp_wg_up || s->corp_probe_ts != prev_probe_ts ||
+        (g_corp_probe_cmd_ms && (uint32_t)(now_ms - g_corp_probe_cmd_ms) >= 1200u)) {
+        s->corp_probe_pend_until = 0;
+        g_corp_probe_cmd_ms = 0;
+    }
+    s->corp_refresh_pend_until = 0;
+}
+
 static void extract_bs_node_title(const char *msg, char *out, size_t cap)
 {
     if (!out || !cap) return;
@@ -990,6 +1064,18 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         g_oc_size = ost.st_size;
         parse_oc_cache(s);
         s->oc_mode_pend_until = 0;
+        changed = 1;
+    }
+
+    struct stat cst;
+    if (stat(CORP_CACHE, &cst) == 0 &&
+        (cst.st_ino != g_corp_ino || cst.st_mtim.tv_sec != g_corp_sec ||
+         cst.st_mtim.tv_nsec != g_corp_nsec || cst.st_size != g_corp_size)) {
+        g_corp_ino  = cst.st_ino;
+        g_corp_sec  = cst.st_mtim.tv_sec;
+        g_corp_nsec = cst.st_mtim.tv_nsec;
+        g_corp_size = cst.st_size;
+        parse_corp_cache(s, now_ms);
         changed = 1;
     }
 
@@ -2655,6 +2741,73 @@ void state_act_oc_test_delays(const u60_state_t *s)
     run_bg("/usr/bin/u60-ctl oc-delay-all > " OC_CACHE ".tmp && mv " OC_CACHE ".tmp " OC_CACHE);
 }
 
+void state_corp_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms)
+{
+    if (!screen_on) {
+        g_prev_corp_active = 0;
+        return;
+    }
+    int entered = (active_view && !g_prev_corp_active);
+    g_prev_corp_active = active_view ? 1 : 0;
+
+    if (active_view && s && s->corp_wg_up && !ms_before(now_ms, s->corp_pend_until)) {
+        int probe_cooldown_ok = (g_last_corp_probe_ms == 0) ||
+                                ((uint32_t)(now_ms - g_last_corp_probe_ms) >= 4000u);
+        int probe_due = (g_last_corp_probe_ms == 0) ||
+                        (s->corp_rtt_peer_ms == -2 && probe_cooldown_ok) ||
+                        ((uint32_t)(now_ms - g_last_corp_probe_ms) >= 15000u);
+        if (probe_due) {
+            g_last_corp_probe_ms = now_ms ? now_ms : 1u;
+            g_last_corp_poll_ms  = g_last_corp_probe_ms;
+            run_bg("/usr/libexec/u60-corp-ctl probe");
+            return;
+        }
+    }
+
+    uint32_t interval = active_view ? 2000u : 20000u;
+    if (entered || g_last_corp_poll_ms == 0 || (uint32_t)(now_ms - g_last_corp_poll_ms) >= interval) {
+        g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+        run_bg("/usr/libexec/u60-corp-ctl status");
+    }
+}
+
+void state_request_corp_refresh(u60_state_t *s, uint32_t now_ms)
+{
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    if (s) s->corp_refresh_pend_until = ms_deadline(now_ms, 5000);
+    run_bg("/usr/libexec/u60-corp-ctl status");
+}
+
+void state_act_corp_toggle(u60_state_t *s, int enable, uint32_t now_ms)
+{
+    s->corp_wg_up = enable ? 1 : 0;
+    s->corp_bird_up = enable ? 1 : 0;
+    s->corp_pend_val = s->corp_wg_up;
+    s->corp_pend_until = ms_deadline(now_ms, 10000);
+    if (enable) {
+        g_last_corp_probe_ms = 0;
+    } else {
+        s->corp_ospf_state[0] = 0;
+        s->corp_bgp_state[0] = 0;
+        s->corp_bgp_imported = 0;
+        s->corp_kernel_routes = 0;
+        s->corp_rtt_peer_ms = -2;
+        s->corp_rtt_core_ms = -2;
+        s->corp_rtt_lan_ms = -2;
+    }
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(enable ? "/usr/libexec/u60-corp-ctl toggle 1" : "/usr/libexec/u60-corp-ctl toggle 0");
+}
+
+void state_act_corp_probe(u60_state_t *s, uint32_t now_ms)
+{
+    s->corp_probe_pend_until = ms_deadline(now_ms, 8000);
+    g_corp_probe_cmd_ms  = now_ms ? now_ms : 1u;
+    g_last_corp_probe_ms = g_corp_probe_cmd_ms;
+    g_last_corp_poll_ms  = g_corp_probe_cmd_ms;
+    run_bg("/usr/libexec/u60-corp-ctl probe");
+}
+
 void state_act_chg_suspend_toggle(u60_state_t *s)
 {
     int next = (s->chg_policy == 2) ? 0 : 2;
@@ -3057,4 +3210,29 @@ void state_load_demo(u60_state_t *s)
     s->call_hist[1].duration_sec = 26;
     s->call_hist[1].missed = 0;
     s->call_hist[1].voicemail = 1;
+
+    s->corp_configured = 1;
+    s->corp_wg_up = 1;
+    s->corp_bird_up = 1;
+    snprintf(s->corp_router_id, sizeof(s->corp_router_id), "10.0.0.2");
+    snprintf(s->corp_local_ip, sizeof(s->corp_local_ip), "10.0.0.10");
+    snprintf(s->corp_peer_ip, sizeof(s->corp_peer_ip), "10.0.0.9");
+    snprintf(s->corp_endpoint, sizeof(s->corp_endpoint), "198.51.100.1:51820");
+    snprintf(s->corp_lan_target, sizeof(s->corp_lan_target), "192.0.2.1");
+    s->corp_handshake_age = 18;
+    s->corp_rx_bytes = 8290876ULL;
+    s->corp_tx_bytes = 2697836ULL;
+    snprintf(s->corp_ospf_state, sizeof(s->corp_ospf_state), "Full/PtP");
+    snprintf(s->corp_ospf_nbr, sizeof(s->corp_ospf_nbr), "10.0.0.1");
+    snprintf(s->corp_bgp_state, sizeof(s->corp_bgp_state), "Established");
+    snprintf(s->corp_bgp_nbr, sizeof(s->corp_bgp_nbr), "10.0.0.1");
+    snprintf(s->corp_bgp_asn, sizeof(s->corp_bgp_asn), "65000");
+    s->corp_bgp_imported = 128;
+    s->corp_bgp_preferred = 128;
+    s->corp_kernel_routes = 140;
+    s->corp_snat_pkts = 1240ULL;
+    snprintf(s->corp_snat_ip, sizeof(s->corp_snat_ip), "10.0.0.2");
+    s->corp_rtt_peer_ms = 24;
+    s->corp_rtt_core_ms = 25;
+    s->corp_rtt_lan_ms = 28;
 }

@@ -37,7 +37,7 @@
 #define st_mtim st_mtimespec
 #endif
 
-#define NUM_PAGES 3
+#define NUM_PAGES 4
 #define MAX_NOTIFS 24
 #define MAX_DISMISSED_NOTIFS 192
 #define MAX_READ_SMS 256
@@ -71,6 +71,7 @@ enum {
     SUB_NETCTL     = 20,
     SUB_WIFI_CHAN  = 21,
     SUB_LATENCY    = 22,
+    SUB_CORP       = 23,
 };
 
 enum {
@@ -182,6 +183,9 @@ enum {
     ACT_CHPROBE_TAB,
     ACT_CHPROBE_APPLY_BEST,
     ACT_CHPROBE_SELECT_CH,
+    ACT_CORP_TOGGLE,
+    ACT_CORP_PROBE,
+    ACT_CORP_REFRESH,
 };
 
 static const int NR_BAND_LIST[]  = { 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 };
@@ -1387,6 +1391,15 @@ static int draw_main_statusbar(gfx_ctx_t *g, const u60_state_t *s, const gfx_the
         int rep_x = rx - 15;
         gfx_status_repeater(g, rep_x, cy, s->rep_state == 1, th->txt_main, th->is_light);
         rx = rep_x - 4;
+    }
+    if (s->corp_wg_up && rx > 92) {
+        int corp_ok = (strncmp(s->corp_ospf_state, "Full", 4) == 0 &&
+                       strcmp(s->corp_bgp_state, "Established") == 0);
+        gfx_col_t vc = corp_ok ? th->ok : th->warn;
+        int vw = 28, vx = rx - vw;
+        gfx_round_rect(g, vx, cy - 7, vw, 13, 3, vc, th->is_light ? 42 : 52, vc, th->is_light ? 175 : 195);
+        gfx_text_vcenter(g, FONT_NUM, 9, vx + vw / 2, cy, "VPN", vc, 255, ALIGN_CENTER);
+        rx = vx - 4;
     }
     return rx;
 }
@@ -3792,7 +3805,29 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
     gfx_ios_switch_busy(g, 258, 395, 38, 22, s->voice_enabled, vc_busy, now_ms);
     gfx_hit_add(g, 10, 374, 236, 86, ACT_OPEN_SUB, SUB_VOICE_LOG);
     gfx_hit_add(g, 246, 374, 64, 86, ACT_VOICE_TOGGLE, 0);
-    return 468;
+
+    /* Card 5: Private Network (WireGuard + OSPF + iBGP) Entry (y=470, h=84) */
+    int corp_ok = s->corp_wg_up && s->corp_bird_up &&
+                  strncmp(s->corp_ospf_state, "Full", 4) == 0 &&
+                  strcmp(s->corp_bgp_state, "Established") == 0;
+    gfx_col_t cc = !s->corp_wg_up ? th->txt_muted : (corp_ok ? th->ok : th->warn);
+    gfx_glass_card(g, 10, 470, 300, 84, 16, corp_ok);
+    gfx_hit_add(g, 10, 470, 300, 84, ACT_OPEN_SUB, SUB_CORP);
+    gfx_round_rect(g, 22, 488, 32, 32, 8, cc, th->is_light ? 40 : 52, cc, 150);
+    gfx_text_vcenter(g, FONT_NUM, 10, 38, 504, "VPN", cc, 255, ALIGN_CENTER);
+    gfx_text_vcenter(g, FONT_UI, 14, 64, 498, "公司私网", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 11, 286, 498, !s->corp_wg_up ? "已停用" : (corp_ok ? "已连通" : "收敛中"), cc, 245, ALIGN_RIGHT);
+    gfx_chevron_right(g, 293.0f, 498.0f, 3.4f, th->txt_muted, 200);
+    if (s->corp_wg_up && s->corp_bird_up)
+        snprintf(buf, sizeof(buf), "OSPF %s · BGP %d 条 · %s",
+                 s->corp_ospf_state[0] ? s->corp_ospf_state : "--",
+                 s->corp_bgp_imported,
+                 s->corp_local_ip[0] ? s->corp_local_ip : "--");
+    else
+        snprintf(buf, sizeof(buf), "WireGuard / OSPF / iBGP · 点击管理");
+    utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 11, 272);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, 534, buf, th->txt_sub, 235, ALIGN_LEFT);
+    return 562;
 }
 
 /* ============================================================================
@@ -3913,14 +3948,245 @@ static int draw_sub_settings(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme
     return 472;
 }
 
+/* ============================================================================
+ * PAGE 3 / SUB_CORP: WIREGUARD + OSPF + IBGP PRIVATE NETWORK MONITOR & CONTROL
+ * ============================================================================ */
+static const char *ip_last_octet(const char *ip, const char *fallback)
+{
+    if (!ip || !ip[0]) return fallback;
+    const char *dot = strrchr(ip, '.');
+    return (dot && dot[1]) ? dot : ip;
+}
+
+static const char *ip_last_two(const char *ip, const char *fallback)
+{
+    if (!ip || !ip[0]) return fallback;
+    const char *p = strrchr(ip, '.');
+    if (!p || p == ip) return ip;
+    while (p > ip && *(p - 1) != '.') p--;
+    return p;
+}
+
+static void fmt_corp_bytes(uint64_t b, char *out, size_t cap)
+{
+    if (b < 1024ULL) {
+        snprintf(out, cap, "%lluB", (unsigned long long)b);
+    } else if (b < 1024ULL * 1024ULL) {
+        double kb = (double)b / 1024.0;
+        if (kb >= 100.0) snprintf(out, cap, "%.0fKB", kb);
+        else snprintf(out, cap, "%.1fKB", kb);
+    } else if (b < 1024ULL * 1024ULL * 1024ULL) {
+        double mb = (double)b / (1024.0 * 1024.0);
+        if (mb >= 100.0) snprintf(out, cap, "%.1fMB", mb);
+        else snprintf(out, cap, "%.2fMB", mb);
+    } else {
+        double gb = (double)b / (1024.0 * 1024.0 * 1024.0);
+        snprintf(out, cap, "%.2fGB", gb);
+    }
+}
+
+static int draw_corp_cards(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
+                           const gfx_theme_t *th, int top_y)
+{
+    char buf[96], v1[24], v2[24];
+    int y = top_y;
+    int tog_busy = ms_before(now_ms, s->corp_pend_until);
+    int prb_busy = ms_before(now_ms, s->corp_probe_pend_until);
+    int ref_busy = ms_before(now_ms, s->corp_refresh_pend_until);
+
+    int ospf_full = s->corp_wg_up && s->corp_bird_up && strncmp(s->corp_ospf_state, "Full", 4) == 0;
+    int bgp_est   = s->corp_wg_up && s->corp_bird_up && strcmp(s->corp_bgp_state, "Established") == 0;
+    int all_ok    = ospf_full && bgp_est;
+
+    const char *st_lbl = !s->corp_configured ? "未配置" :
+                         (!s->corp_wg_up ? "已停用" : (all_ok ? "已连通" : "收敛中"));
+    gfx_col_t st_col   = !s->corp_configured ? th->txt_muted :
+                         (!s->corp_wg_up ? th->txt_muted : (all_ok ? th->ok : th->warn));
+
+    /* Card 1: Status Summary & Master Toggle (h=104) */
+    gfx_glass_card(g, 10, y, 300, 104, 16, s->corp_wg_up);
+    int tw = gfx_text_vcenter(g, FONT_UI, 15, 22, y + 24, "公司私网", th->txt_main, 255, ALIGN_LEFT);
+    int px = 22 + tw + 8;
+    int pw = gfx_text_width(FONT_UI, 10, st_lbl) + 14;
+    if (pw < 44) pw = 44;
+    gfx_round_rect(g, px, y + 15, pw, 18, 9, st_col, th->is_light ? 36 : 48, st_col, th->is_light ? 140 : 155);
+    gfx_text_vcenter(g, FONT_UI, 10, px + pw / 2, y + 24, st_lbl, st_col, 255, ALIGN_CENTER);
+
+    gfx_ios_switch_busy(g, 256, y + 13, 42, 22, s->corp_wg_up, tog_busy, now_ms);
+    gfx_hit_add(g, 232, y, 78, 46, ACT_CORP_TOGGLE, 0);
+
+    if (s->corp_wg_up) {
+        snprintf(buf, sizeof(buf), "WG %s → %s",
+                 s->corp_local_ip[0] ? s->corp_local_ip : "--",
+                 ip_last_octet(s->corp_peer_ip, "--"));
+    } else {
+        snprintf(buf, sizeof(buf), s->corp_configured ? "WireGuard 隧道已关闭" : "未检测到 wg-company 配置");
+    }
+    utf8_fit_px(v1, sizeof(v1), buf, FONT_UI, 12, 188);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 55, v1, th->txt_sub, 245, ALIGN_LEFT);
+
+    gfx_col_t hs_col = th->txt_muted;
+    int hs_age = s->corp_handshake_age;
+    if (hs_age >= 0 && s->corp_ts > 0) {
+        long dt = (long)time(NULL) - s->corp_ts;
+        if (dt > 0 && dt <= 10) hs_age += (int)dt;
+    }
+    if (!s->corp_wg_up) {
+        snprintf(buf, sizeof(buf), "--");
+    } else if (hs_age >= 0) {
+        if (hs_age < 120)
+            snprintf(buf, sizeof(buf), "握手 %ds", hs_age);
+        else if (hs_age < 3600)
+            snprintf(buf, sizeof(buf), "握手 %dm", hs_age / 60);
+        else
+            snprintf(buf, sizeof(buf), "握手 %dh", hs_age / 3600);
+        hs_col = (hs_age < 180) ? th->ok : th->warn;
+    } else {
+        snprintf(buf, sizeof(buf), "未握手");
+        hs_col = th->warn;
+    }
+    gfx_text_vcenter(g, FONT_UI, 11, 298, y + 55, buf, hs_col, 245, ALIGN_RIGHT);
+
+    const char *port_p = strrchr(s->corp_endpoint, ':');
+    if (s->corp_router_id[0] && port_p)
+        snprintf(buf, sizeof(buf), "ID %s · %s", s->corp_router_id, port_p);
+    else if (s->corp_router_id[0])
+        snprintf(buf, sizeof(buf), "ID %s", s->corp_router_id);
+    else if (s->corp_bgp_asn[0])
+        snprintf(buf, sizeof(buf), "AS %s", s->corp_bgp_asn);
+    else
+        snprintf(buf, sizeof(buf), "ID --");
+    utf8_fit_px(v1, sizeof(v1), buf, FONT_UI, 11, 154);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 82, v1, th->txt_muted, 240, ALIGN_LEFT);
+
+    if (s->corp_wg_up) {
+        fmt_corp_bytes(s->corp_rx_bytes, v1, sizeof(v1));
+        fmt_corp_bytes(s->corp_tx_bytes, v2, sizeof(v2));
+        snprintf(buf, sizeof(buf), "↓%s ↑%s", v1, v2);
+    } else {
+        snprintf(buf, sizeof(buf), "↓0B ↑0B");
+    }
+    gfx_text_vcenter(g, FONT_NUM, 11, 298, y + 82, buf, th->txt_muted, 240, ALIGN_RIGHT);
+    y += 114;
+
+    /* Row 2: OSPF & iBGP Dual Cards (h=98) */
+    gfx_glass_card(g, 10, y, 146, 98, 16, ospf_full);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 21, "OSPF", th->txt_muted, 250, ALIGN_LEFT);
+    gfx_disc(g, 142.0f, (float)(y + 21), 3.4f,
+             ospf_full ? th->ok : ((s->corp_wg_up && s->corp_bird_up) ? th->warn : th->txt_muted), 250);
+    const char *os_txt = !s->corp_bird_up ? "未运行" : (s->corp_ospf_state[0] ? s->corp_ospf_state : "等待中");
+    gfx_col_t os_col = ospf_full ? th->ok : ((s->corp_wg_up && s->corp_bird_up) ? th->warn : th->txt_muted);
+    gfx_text_base(g, FONT_NUM, 20, 22, y + 56, os_txt, os_col, 255, ALIGN_LEFT);
+    snprintf(buf, sizeof(buf), "邻居 %s", s->corp_ospf_nbr[0] ? s->corp_ospf_nbr : "--");
+    utf8_fit_px(v1, sizeof(v1), buf, FONT_UI, 11, 126);
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 79, v1, th->txt_muted, 235, ALIGN_LEFT);
+
+    gfx_glass_card(g, 164, y, 146, 98, 16, bgp_est);
+    gfx_text_vcenter(g, FONT_UI, 12, 176, y + 21, "iBGP", th->txt_muted, 250, ALIGN_LEFT);
+    gfx_disc(g, 296.0f, (float)(y + 21), 3.4f,
+             bgp_est ? th->ok : ((s->corp_wg_up && s->corp_bird_up) ? th->warn : th->txt_muted), 250);
+    if (bgp_est) {
+        snprintf(v1, sizeof(v1), "%d", s->corp_bgp_imported);
+        gfx_val_unit(g, 176, y + 56, v1, 26, th->ok, 4, "条路由", 11, th->txt_muted, ALIGN_LEFT);
+    } else {
+        const char *bs_txt = !s->corp_bird_up ? "未运行" : (s->corp_bgp_state[0] ? s->corp_bgp_state : "等待中");
+        gfx_text_base(g, FONT_UI, 17, 176, y + 56, bs_txt,
+                      (s->corp_wg_up && s->corp_bird_up) ? th->warn : th->txt_muted, 255, ALIGN_LEFT);
+    }
+    snprintf(buf, sizeof(buf), "内核路由 %d 条", s->corp_kernel_routes);
+    gfx_text_vcenter(g, FONT_UI, 11, 176, y + 79, buf, th->txt_muted, 235, ALIGN_LEFT);
+    y += 108;
+
+    /* Card 3: 3-Hop Connectivity & SNAT (h=122) */
+    gfx_glass_card(g, 10, y, 300, 122, 16, 0);
+    gfx_hit_add(g, 10, y, 300, 122, ACT_CORP_PROBE, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 19, "内网连通性", th->txt_muted, 250, ALIGN_LEFT);
+    if (prb_busy) {
+        gfx_spinner(g, 290.0f, (float)(y + 19), 5.0f, 1.5f, now_ms, th->accent2);
+    } else if (s->corp_wg_up && s->corp_probe_ts > 0) {
+        long age = (long)time(NULL) - s->corp_probe_ts;
+        if (age < 2)
+            snprintf(buf, sizeof(buf), "刚刚");
+        else if (age < 60)
+            snprintf(buf, sizeof(buf), "%lds前", age);
+        else
+            snprintf(buf, sizeof(buf), "%ldm前", age / 60);
+        gfx_text_vcenter(g, FONT_UI, 11, 286, y + 19, buf, th->accent2, 245, ALIGN_RIGHT);
+        gfx_chevron_right(g, 293.0f, (float)(y + 19), 3.2f, th->accent2, 235);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 11, 286, y + 19, "点击探测", th->accent2, 245, ALIGN_RIGHT);
+        gfx_chevron_right(g, 293.0f, (float)(y + 19), 3.2f, th->accent2, 235);
+    }
+
+    char lbl0[32], lbl1[32], lbl2[32];
+    snprintf(lbl0, sizeof(lbl0), "隧道 %s", ip_last_octet(s->corp_peer_ip, "--"));
+    snprintf(lbl1, sizeof(lbl1), "核心 %s", ip_last_octet(s->corp_ospf_nbr[0] ? s->corp_ospf_nbr : s->corp_bgp_nbr, "--"));
+    snprintf(lbl2, sizeof(lbl2), "内网 %s", ip_last_two(s->corp_lan_target, "--"));
+    const char *tlbls[3] = { lbl0, lbl1, lbl2 };
+    int rtts[3] = { s->corp_rtt_peer_ms, s->corp_rtt_core_ms, s->corp_rtt_lan_ms };
+    gfx_col_t tile_bg = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
+    int tile_a = th->is_light ? 12 : 16;
+    int tile_ba = th->is_light ? 24 : 26;
+
+    for (int i = 0; i < 3; i++) {
+        int tx = 20 + i * 96;
+        gfx_round_rect(g, tx, y + 34, 88, 54, 11, tile_bg, tile_a, tile_bg, tile_ba);
+        gfx_text_vcenter(g, FONT_UI, 10, tx + 44, y + 49, tlbls[i], th->txt_muted, 235, ALIGN_CENTER);
+        if (rtts[i] >= 0) {
+            snprintf(buf, sizeof(buf), "%d ms", rtts[i]);
+            gfx_col_t rc = rtts[i] < 80 ? th->ok : (rtts[i] < 180 ? th->warn : th->bad);
+            gfx_text_vcenter(g, FONT_NUM, 16, tx + 44, y + 71, buf, rc, 255, ALIGN_CENTER);
+        } else if (rtts[i] == -1) {
+            gfx_text_vcenter(g, FONT_UI, 12, tx + 44, y + 71, "超时", th->bad, 245, ALIGN_CENTER);
+        } else {
+            gfx_text_vcenter(g, FONT_NUM, 14, tx + 44, y + 71, "--", th->txt_muted, 190, ALIGN_CENTER);
+        }
+    }
+
+    snprintf(buf, sizeof(buf), "SNAT .0/24 → %s", ip_last_octet(s->corp_snat_ip[0] ? s->corp_snat_ip : s->corp_router_id, "--"));
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 106, buf, th->txt_muted, 235, ALIGN_LEFT);
+    snprintf(buf, sizeof(buf), "命中 %llu 包", (unsigned long long)s->corp_snat_pkts);
+    gfx_text_vcenter(g, FONT_NUM, 11, 298, y + 106, buf, th->txt_muted, 235, ALIGN_RIGHT);
+    y += 132;
+
+    /* Row 4: Single 2-Button Action Row (h=48) */
+    const char *blbl[2] = { "测延迟", "刷新状态" };
+    int bact[2] = { ACT_CORP_PROBE, ACT_CORP_REFRESH };
+    int bbusy[2] = { prb_busy, ref_busy };
+    for (int i = 0; i < 2; i++) {
+        int bx = i ? 164 : 10;
+        int by = y;
+        gfx_glass_card(g, bx, by, 146, 48, 14, bbusy[i]);
+        if (bbusy[i]) {
+            gfx_spinner(g, (float)(bx + 32), (float)(by + 24), 5.0f, 1.6f, now_ms, th->accent2);
+            gfx_text_vcenter(g, FONT_UI, 13, bx + 80, by + 24, blbl[i], th->accent2, 255, ALIGN_CENTER);
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 13, bx + 73, by + 24, blbl[i], th->txt_main, 250, ALIGN_CENTER);
+        }
+        gfx_hit_add(g, bx, by, 146, 48, bact[i], 0);
+    }
+    return y + 48;
+}
+
+static void draw_page_corp(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    (void)draw_corp_cards(g, s, now_ms, th, 34);
+}
+
+static int draw_sub_corp(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    return draw_corp_cards(g, s, now_ms, th, 72) + 6;
+}
+
 static void draw_main_page(gfx_ctx_t *g, int page, const u60_state_t *s, const ui_nav_t *nv,
                            uint32_t now_ms, const gfx_theme_t *th)
 {
-    /* Main Carousel Order (NUM_PAGES = 3): 0=网络, 1=首页 (Default Center), 2=WiFi */
+    /* Main Carousel Order (NUM_PAGES = 4): 0=网络, 1=首页 (Default Center), 2=WiFi, 3=私网 */
     switch (page) {
     case 0: draw_page_network(g, s, nv, now_ms, th); break;
     case 1: draw_page_home(g, s, th); break;
-    default: draw_page_wifi(g, s, nv, now_ms, th); break;
+    case 2: draw_page_wifi(g, s, nv, now_ms, th); break;
+    default: draw_page_corp(g, s, now_ms, th); break;
     }
 }
 
@@ -5894,6 +6160,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NETMODE:   title = "网络设置"; break;
     case SUB_NETCTL:    title = "网络控制"; break;
     case SUB_OPENCLASH: title = "OpenClash"; rtag = "测延迟"; ract = ACT_OC_TEST; break;
+    case SUB_CORP:      title = "公司私网"; rtag = "探测"; ract = ACT_CORP_PROBE; break;
     case SUB_WIFI_CFG:  title = "功率与国家地区"; break;
     case SUB_WIFI_CHAN:
         title = "信道探测";
@@ -5958,6 +6225,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NETMODE:   end_y = draw_sub_netmode(g, s, nv, now_ms, th); break;
     case SUB_NETCTL:    end_y = draw_sub_netctl(g, s, now_ms, th); break;
     case SUB_OPENCLASH: end_y = draw_sub_openclash(g, s, now_ms, th); break;
+    case SUB_CORP:      end_y = draw_sub_corp(g, s, now_ms, th); break;
     case SUB_WIFI_CFG:  end_y = draw_sub_wifi_cfg(g, s, now_ms, th); break;
     case SUB_WIFI_CHAN: end_y = draw_sub_wifi_chan(g, s, nv, now_ms, th); break;
     case SUB_BATTERY:   end_y = draw_sub_battery(g, s, th); break;
@@ -6546,6 +6814,7 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
             nv->plmn_manual_tab = (!strcmp(s->net_sel_mode, "manual") || s->plmn_scanning ||
                                    ms_before(now_ms, s->plmn_scan_pend_until) || s->plmn_n > 0) ? 1 : 0;
         else if (param == SUB_OPENCLASH || param == SUB_TOOLS) state_request_oc_refresh();
+        if (param == SUB_TOOLS) state_request_corp_refresh(NULL, now_ms);
         if (param == SUB_SMS || param == SUB_TOOLS) state_request_sms_refresh();
         if (param == SUB_IPCHECK && !s->ipchk_loading &&
             ((!s->direct_v4[0] && !s->direct_v6[0]) || (s->oc_running && !s->proxy_v4[0])))
@@ -7016,6 +7285,18 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
     case ACT_OC_TEST:
         state_act_oc_test_delays(s);
         show_toast(nv, "正在测试节点延迟...", now_ms);
+        break;
+    case ACT_CORP_TOGGLE:
+        state_act_corp_toggle(s, !s->corp_wg_up, now_ms);
+        show_toast(nv, s->corp_wg_up ? "正在启动私网隧道..." : "正在断开私网隧道...", now_ms);
+        break;
+    case ACT_CORP_PROBE:
+        state_act_corp_probe(s, now_ms);
+        show_toast(nv, "正在探测内网延迟...", now_ms);
+        break;
+    case ACT_CORP_REFRESH:
+        state_request_corp_refresh(s, now_ms);
+        show_toast(nv, "正在刷新私网状态...", now_ms);
         break;
     case ACT_SPEEDTEST_TOGGLE:
         state_act_speedtest_toggle(s, now_ms);
@@ -7868,6 +8149,9 @@ int main(int argc, char **argv)
                 busy_anim = state_has_pending(&st, now);
                 if (busy_anim) dirty = 1;
                 state_nbr_tick(&st, nv.subpage == SUB_NBR, 1, now);
+                int corp_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
+                                       ((nv.page == 3 && nv.subpage == SUB_NONE) || nv.subpage == SUB_CORP);
+                state_corp_tick(&st, corp_view_active, 1, now);
             }
             if (nv.toast[0] && !ms_before(now, nv.toast_until)) {
                 nv.toast[0] = 0;

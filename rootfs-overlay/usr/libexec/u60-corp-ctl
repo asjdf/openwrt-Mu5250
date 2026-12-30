@@ -1,0 +1,272 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# u60-corp-ctl: Lightweight WireGuard/OSPF/iBGP status & control bridge for the 3.5" LCD UI
+set -u
+
+ACTION="${1:-status}"
+IFACE="company"
+OUT="/tmp/u60-scr-corp.json"
+RTT_FILE="/tmp/u60-scr-corp.rtt"
+LOCK_FILE="/tmp/u60-corp-ctl.lock"
+CONF_FILE="/etc/u60-corp.conf"
+LAN_TARGET_CFG=""
+if [ -r "$CONF_FILE" ]; then
+	while IFS='=' read -r k v; do
+		case "$k" in
+			LAN_TARGET) LAN_TARGET_CFG="$v" ;;
+		esac
+	done < "$CONF_FILE"
+fi
+
+json_esc() {
+	printf '%s' "${1:-}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\r\n\t'
+}
+
+num_or_def() {
+	case "${1:-}" in
+		''|*[!0-9-]*) printf '%s' "${2:-0}" ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+read_rtt_cache() {
+	rtt_peer=-2
+	rtt_core=-2
+	rtt_lan=-2
+	probe_ts=0
+	lan_target=""
+	if [ -r "$RTT_FILE" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				rtt_peer)   rtt_peer="$(num_or_def "$v" -2)" ;;
+				rtt_core)   rtt_core="$(num_or_def "$v" -2)" ;;
+				rtt_lan)    rtt_lan="$(num_or_def "$v" -2)" ;;
+				probe_ts)   probe_ts="$(num_or_def "$v" 0)" ;;
+				lan_target) lan_target="$v" ;;
+			esac
+		done < "$RTT_FILE"
+	fi
+}
+
+clear_rtt_cache() {
+	rm -f "$RTT_FILE" 2>/dev/null || :
+	rtt_peer=-2
+	rtt_core=-2
+	rtt_lan=-2
+	probe_ts=0
+	lan_target=""
+}
+
+ping_one_ms() {
+	_tgt="${1:-}"
+	_out="${2:-}"
+	if [ -z "$_tgt" ]; then
+		printf -- '-1\n' > "$_out"
+		return 0
+	fi
+	_res="$(ping -c 1 -W 2 "$_tgt" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n 1)"
+	if [ -n "$_res" ]; then
+		awk -v t="$_res" 'BEGIN { printf "%d\n", t + 0.5 }' > "$_out" 2>/dev/null || printf -- '-1\n' > "$_out"
+	else
+		printf -- '-1\n' > "$_out"
+	fi
+}
+
+pick_lan_target() {
+	if [ -n "$LAN_TARGET_CFG" ]; then
+		printf '%s\n' "$LAN_TARGET_CFG"
+		return 0
+	fi
+	ip route show dev "$IFACE" 2>/dev/null | awk '/^192\.168\.[0-9]+\.0\/24 /{split($1,a,"."); print a[1]"."a[2]"."a[3]".1"; exit}'
+}
+
+collect_status() {
+	now_s="$(date +%s 2>/dev/null || echo 0)"
+	configured=0
+	if [ -x /etc/init.d/wg-company ] || [ -f /etc/wireguard/company.conf ]; then
+		configured=1
+	fi
+
+	wg_up=0
+	endpoint=""
+	hs_age=-1
+	rx_bytes=0
+	tx_bytes=0
+	local_ip=""
+	peer_ip=""
+	router_id=""
+	kernel_routes=0
+
+	if [ -d "/sys/class/net/$IFACE" ]; then
+		wg_up=1
+		# Read ONLY peer row (NR==2) from wg dump; NEVER touch interface row (NR==1) holding private key.
+		if command -v wg >/dev/null 2>&1; then
+			_wg_line="$(wg show "$IFACE" dump 2>/dev/null | awk -F'\t' 'NR==2 { print $3 "\t" $5 "\t" $6 "\t" $7; exit }')"
+			if [ -n "$_wg_line" ]; then
+				_oifs="$IFS"
+				IFS="$(printf '\t')"
+				set -- $_wg_line
+				IFS="$_oifs"
+				_ep="${1:-}"
+				_hs="${2:-0}"
+				_rx="${3:-0}"
+				_tx="${4:-0}"
+				[ "$_ep" != "(none)" ] && endpoint="$_ep"
+				_hs="$(num_or_def "$_hs" 0)"
+				if [ "$_hs" -gt 0 ] && [ "$now_s" -ge "$_hs" ]; then
+					hs_age=$((now_s - _hs))
+				fi
+				rx_bytes="$(num_or_def "$_rx" 0)"
+				tx_bytes="$(num_or_def "$_tx" 0)"
+			fi
+		fi
+
+		_addr_line="$(ip -4 addr show dev "$IFACE" 2>/dev/null | awk '/inet /{print $2, $3, $4; exit}')"
+		if [ -n "$_addr_line" ]; then
+			local_ip="$(printf '%s\n' "$_addr_line" | awk '{split($1,a,"/"); print a[1]}')"
+			if printf '%s\n' "$_addr_line" | awk '{print $2}' | grep -qx 'peer'; then
+				peer_ip="$(printf '%s\n' "$_addr_line" | awk '{split($3,a,"/"); print a[1]}')"
+			fi
+		fi
+
+		kernel_routes="$(ip route show dev "$IFACE" 2>/dev/null | wc -l | tr -d ' ')"
+		kernel_routes="$(num_or_def "$kernel_routes" 0)"
+	fi
+
+	router_id="$(ip -4 addr show dev lo 2>/dev/null | awk '/inet / && $2 !~ /^127\./ {split($2,a,"/"); print a[1]; exit}')"
+
+	bird_up=0
+	ospf_nbr=""
+	ospf_state=""
+	bgp_state=""
+	bgp_nbr=""
+	bgp_asn=""
+	bgp_imported=0
+	bgp_preferred=0
+
+	if pidof bird >/dev/null 2>&1; then
+		bird_up=1
+		if command -v birdc >/dev/null 2>&1; then
+			_ospf="$(birdc show ospf neighbors 2>/dev/null | awk -v iface="$IFACE" '$5 == iface {print $1 "\t" $3; exit}')"
+			if [ -n "$_ospf" ]; then
+				ospf_nbr="$(printf '%s\n' "$_ospf" | cut -f1)"
+				ospf_state="$(printf '%s\n' "$_ospf" | cut -f2)"
+			fi
+
+			_bgp_out="$(birdc show protocols all bgp_company 2>/dev/null || :)"
+			if [ -n "$_bgp_out" ]; then
+				bgp_state="$(printf '%s\n' "$_bgp_out" | awk '/BGP state:/{print $3; exit}')"
+				bgp_nbr="$(printf '%s\n' "$_bgp_out" | awk '/Neighbor address:/{print $3; exit}')"
+				bgp_asn="$(printf '%s\n' "$_bgp_out" | awk '/Neighbor AS:/{print $3; exit}')"
+				_rline="$(printf '%s\n' "$_bgp_out" | awk '/Routes:/{print $0; exit}')"
+				if [ -n "$_rline" ]; then
+					bgp_imported="$(printf '%s\n' "$_rline" | sed -n 's/.*Routes:[[:space:]]*\([0-9]*\) imported.*/\1/p')"
+					bgp_preferred="$(printf '%s\n' "$_rline" | sed -n 's/.*, \([0-9]*\) preferred.*/\1/p')"
+					bgp_imported="$(num_or_def "$bgp_imported" 0)"
+					bgp_preferred="$(num_or_def "$bgp_preferred" 0)"
+				fi
+			fi
+		fi
+	fi
+
+	snat_pkts=0
+	snat_ip=""
+	if command -v nft >/dev/null 2>&1; then
+		_nft="$(nft list chain inet fw4 srcnat_company 2>/dev/null | grep 'snat ip to ' | head -n 1 || :)"
+		if [ -n "$_nft" ]; then
+			snat_pkts="$(printf '%s\n' "$_nft" | sed -n 's/.*packets \([0-9]*\).*/\1/p')"
+			snat_ip="$(printf '%s\n' "$_nft" | sed -n 's/.*snat ip to \([0-9.]*\).*/\1/p')"
+			snat_pkts="$(num_or_def "$snat_pkts" 0)"
+		fi
+	fi
+
+	read_rtt_cache
+	if [ "$wg_up" = "0" ]; then
+		rtt_peer=-2
+		rtt_core=-2
+		rtt_lan=-2
+		probe_ts=0
+	fi
+
+	if [ -z "$lan_target" ] && [ "$wg_up" = "1" ]; then
+		lan_target="$(pick_lan_target)"
+	fi
+
+	_json="$(printf '{"configured":%d,"wg_up":%d,"bird_up":%d,"router_id":"%s","local_ip":"%s","peer_ip":"%s","endpoint":"%s","handshake_age":%d,"rx_bytes":%s,"tx_bytes":%s,"ospf_state":"%s","ospf_nbr":"%s","bgp_state":"%s","bgp_nbr":"%s","bgp_asn":"%s","bgp_imported":%d,"bgp_preferred":%d,"kernel_routes":%d,"snat_pkts":%s,"snat_ip":"%s","lan_target":"%s","rtt_peer_ms":%d,"rtt_core_ms":%d,"rtt_lan_ms":%d,"probe_ts":%d,"ts":%d}\n' \
+		"$configured" "$wg_up" "$bird_up" \
+		"$(json_esc "$router_id")" "$(json_esc "$local_ip")" "$(json_esc "$peer_ip")" "$(json_esc "$endpoint")" \
+		"$hs_age" "$rx_bytes" "$tx_bytes" \
+		"$(json_esc "$ospf_state")" "$(json_esc "$ospf_nbr")" \
+		"$(json_esc "$bgp_state")" "$(json_esc "$bgp_nbr")" "$(json_esc "$bgp_asn")" \
+		"$bgp_imported" "$bgp_preferred" "$kernel_routes" \
+		"$snat_pkts" "$(json_esc "$snat_ip")" "$(json_esc "$lan_target")" \
+		"$rtt_peer" "$rtt_core" "$rtt_lan" "$probe_ts" "$now_s")"
+
+	printf '%s\n' "$_json" > "${OUT}.tmp" && mv -f "${OUT}.tmp" "$OUT"
+	printf '%s\n' "$_json"
+}
+
+run_probe() {
+	if [ ! -d "/sys/class/net/$IFACE" ]; then
+		clear_rtt_cache
+		collect_status
+		return 0
+	fi
+	_peer="$(ip -4 addr show dev "$IFACE" 2>/dev/null | awk '/inet .* peer /{split($4,a,"/"); print a[1]; exit}')"
+	_core=""
+	if pidof bird >/dev/null 2>&1 && command -v birdc >/dev/null 2>&1; then
+		_core="$(birdc show ospf neighbors 2>/dev/null | awk -v iface="$IFACE" '$5 == iface {print $1; exit}')"
+		[ -n "$_core" ] || _core="$(birdc show protocols all bgp_company 2>/dev/null | awk '/Neighbor address:/{print $3; exit}')"
+	fi
+	_lan="$(pick_lan_target)"
+
+	_td="/tmp/.u60-corp-probe.$$"
+	mkdir -p "$_td"
+	ping_one_ms "$_peer" "$_td/peer" &
+	_p1=$!
+	ping_one_ms "$_core" "$_td/core" &
+	_p2=$!
+	ping_one_ms "$_lan" "$_td/lan" &
+	_p3=$!
+	wait "$_p1" "$_p2" "$_p3" 2>/dev/null || :
+
+	_rp="$(num_or_def "$(cat "$_td/peer" 2>/dev/null)" -1)"
+	_rc="$(num_or_def "$(cat "$_td/core" 2>/dev/null)" -1)"
+	_rl="$(num_or_def "$(cat "$_td/lan" 2>/dev/null)" -1)"
+	rm -rf "$_td" 2>/dev/null || :
+
+	_ts="$(date +%s 2>/dev/null || echo 0)"
+	printf 'rtt_peer=%d\nrtt_core=%d\nrtt_lan=%d\nprobe_ts=%d\nlan_target=%s\n' \
+		"$_rp" "$_rc" "$_rl" "$_ts" "$_lan" > "${RTT_FILE}.tmp" && mv -f "${RTT_FILE}.tmp" "$RTT_FILE"
+	collect_status
+}
+
+exec 9>"$LOCK_FILE"
+case "$ACTION" in
+	status)
+		flock -n 9 || exit 0
+		collect_status
+		;;
+	probe)
+		flock -w 12 9 || exit 0
+		run_probe
+		;;
+	toggle)
+		flock -w 15 9 || exit 0
+		val="${2:-0}"
+		if [ "$val" = "1" ]; then
+			[ -x /etc/init.d/wg-company ] && /etc/init.d/wg-company start >/dev/null 2>&1 || :
+			[ -x /etc/init.d/bird ] && /etc/init.d/bird start >/dev/null 2>&1 || :
+			sleep 2
+		else
+			[ -x /etc/init.d/bird ] && /etc/init.d/bird stop >/dev/null 2>&1 || :
+			[ -x /etc/init.d/wg-company ] && /etc/init.d/wg-company stop >/dev/null 2>&1 || :
+			clear_rtt_cache
+		fi
+		collect_status
+		;;
+	*)
+		echo "usage: $0 {status|probe|toggle <1|0>}" >&2
+		exit 1
+		;;
+esac

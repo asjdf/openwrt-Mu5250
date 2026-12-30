@@ -303,6 +303,38 @@ typedef struct {
     int  oc_delays[MAX_OC_NODES];
     int  oc_node_n;
 
+    /* Private Network (WireGuard + OSPF + iBGP) */
+    int      corp_configured;
+    int      corp_wg_up;
+    int      corp_bird_up;
+    char     corp_router_id[20];
+    char     corp_local_ip[20];
+    char     corp_peer_ip[20];
+    char     corp_endpoint[48];
+    char     corp_lan_target[20];
+    int      corp_handshake_age;
+    uint64_t corp_rx_bytes;
+    uint64_t corp_tx_bytes;
+    uint64_t corp_snat_pkts;
+    char     corp_ospf_state[20];
+    char     corp_ospf_nbr[20];
+    char     corp_bgp_state[20];
+    char     corp_bgp_nbr[20];
+    char     corp_bgp_asn[16];
+    char     corp_snat_ip[20];
+    int      corp_bgp_imported;
+    int      corp_bgp_preferred;
+    int      corp_kernel_routes;
+    int      corp_rtt_peer_ms;
+    int      corp_rtt_core_ms;
+    int      corp_rtt_lan_ms;
+    long     corp_probe_ts;
+    long     corp_ts;
+    uint32_t corp_pend_until;
+    uint32_t corp_probe_pend_until;
+    uint32_t corp_refresh_pend_until;
+    int      corp_pend_val;
+
     /* System */
     long uptime_sec;
     int  cpu_pct;
@@ -484,6 +516,10 @@ void state_act_oc_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_oc_mode(u60_state_t *s, const char *mode, uint32_t now_ms);
 void state_act_oc_select(u60_state_t *s, const char *node);
 void state_act_oc_test_delays(const u60_state_t *s);
+void state_corp_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
+void state_request_corp_refresh(u60_state_t *s, uint32_t now_ms);
+void state_act_corp_toggle(u60_state_t *s, int enable, uint32_t now_ms);
+void state_act_corp_probe(u60_state_t *s, uint32_t now_ms);
 void state_act_chg_suspend_toggle(u60_state_t *s);
 void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);
