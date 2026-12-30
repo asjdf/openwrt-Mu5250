@@ -21,7 +21,6 @@
 				"/data/openwrt-custom/state/boot_mode": [ "read" ],
 				"/proc/sys/kernel/osrelease": [ "read" ],
 				"/tmp/u60pro-kmod-sdk.tar.gz": [ "read" ],
-				"/usr/sbin/nft -j list counters table inet carbon_acct": [ "exec" ],
 				"/usr/sbin/nlbw -c json -g mac -n": [ "exec" ],
 				"/usr/bin/u60-ctl": [ "exec" ],
 				"/usr/sbin/u60-kmod-ctl": [ "exec" ],

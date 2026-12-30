@@ -107,8 +107,12 @@ if [ "$BINS_ONLY" = "0" ]; then
     ./scripts/feeds update -a
     ./scripts/feeds install -a
 
-    if [ ! -d package/luci-theme-argon ]; then
-        git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon
+    rm -rf package/luci-theme-argon
+    if [ ! -d package/luci-theme-aurora ]; then
+        git clone --depth 1 https://github.com/eamonxg/luci-theme-aurora.git package/luci-theme-aurora
+    fi
+    if [ ! -d package/luci-app-aurora-config ]; then
+        git clone --depth 1 https://github.com/eamonxg/luci-app-aurora-config.git package/luci-app-aurora-config
     fi
     if [ ! -d package/openclash/luci-app-openclash ] && [ ! -d package/luci-app-openclash ]; then
         if git clone --depth 1 --filter=blob:none --sparse https://github.com/vernesong/OpenClash.git package/openclash; then

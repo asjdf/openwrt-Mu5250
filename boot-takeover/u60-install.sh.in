@@ -578,6 +578,7 @@ if [ "$IS_UPGRADE" = "1" ]; then
 		etc/config/network \
 		etc/config/dhcp \
 		etc/config/firewall \
+		etc/config/aurora \
 		etc/config/openclash \
 		etc/config/system \
 		etc/config/dropbear \

@@ -1,6 +1,6 @@
 config core 'main'
 	option lang 'zh_cn'
-	option mediaurlbase '/luci-static/argon'
+	option mediaurlbase '/luci-static/aurora'
 	option resourcebase '/luci-static/resources'
 	option ubuspath '/ubus/'
 
@@ -25,10 +25,7 @@ config internal 'ccache'
 	option enable '1'
 
 config internal 'themes'
-	option Argon '/luci-static/argon'
-	option Bootstrap '/luci-static/bootstrap'
-	option BootstrapDark '/luci-static/bootstrap-dark'
-	option BootstrapLight '/luci-static/bootstrap-light'
+	option Aurora '/luci-static/aurora'
 
 config internal 'apply'
 	option rollback '90'
