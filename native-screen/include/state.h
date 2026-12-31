@@ -113,6 +113,15 @@ typedef struct {
     int  noise; /* dBm */
 } u60_chan_item_t;
 
+#define MAX_CORP_ROUTES 24
+
+typedef struct {
+    char cidr[24];
+    char gw[20];
+    int  enabled;
+    int  active;
+} u60_corp_route_t;
+
 typedef struct {
     /* Modem & RF */
     int  registered;
@@ -327,6 +336,7 @@ typedef struct {
     char     corp_local_ip[20];
     char     corp_peer_ip[20];
     char     corp_endpoint[48];
+    char     corp_wan_gw[20];
     char     corp_lan_target[20];
     int      corp_handshake_age;
     uint64_t corp_rx_bytes;
@@ -350,6 +360,8 @@ typedef struct {
     uint32_t corp_probe_pend_until;
     uint32_t corp_refresh_pend_until;
     int      corp_pend_val;
+    u60_corp_route_t corp_routes[MAX_CORP_ROUTES];
+    int      corp_route_n;
 
     /* System */
     long uptime_sec;
@@ -539,6 +551,9 @@ void state_corp_tick(u60_state_t *s, int active_view, int screen_on, uint32_t no
 void state_request_corp_refresh(u60_state_t *s, uint32_t now_ms);
 void state_act_corp_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_corp_probe(u60_state_t *s, uint32_t now_ms);
+void state_act_corp_route_save(u60_state_t *s, int idx, const char *cidr, const char *gw, int enabled, uint32_t now_ms);
+void state_act_corp_route_toggle(u60_state_t *s, int idx, uint32_t now_ms);
+void state_act_corp_route_del(u60_state_t *s, int idx, uint32_t now_ms);
 void state_act_chg_suspend_toggle(u60_state_t *s);
 void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);

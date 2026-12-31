@@ -811,7 +811,7 @@ static uint64_t json_get_u64(const char *obj, const char *key, uint64_t def)
 
 static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
 {
-    static char buf[4096];
+    static char buf[8192];
     if (read_file_buf(CORP_CACHE, buf, sizeof(buf)) <= 10) return;
 
     s->corp_configured = (int)json_get_int(buf, "configured", s->corp_configured);
@@ -829,6 +829,7 @@ static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
     json_get(buf, "local_ip", s->corp_local_ip, sizeof(s->corp_local_ip));
     json_get(buf, "peer_ip", s->corp_peer_ip, sizeof(s->corp_peer_ip));
     json_get(buf, "endpoint", s->corp_endpoint, sizeof(s->corp_endpoint));
+    json_get(buf, "wan_gw", s->corp_wan_gw, sizeof(s->corp_wan_gw));
     json_get(buf, "lan_target", s->corp_lan_target, sizeof(s->corp_lan_target));
     s->corp_handshake_age = (int)json_get_int(buf, "handshake_age", -1);
     s->corp_rx_bytes = json_get_u64(buf, "rx_bytes", 0);
@@ -855,6 +856,31 @@ static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
         s->corp_probe_pend_until = 0;
         g_corp_probe_cmd_ms = 0;
     }
+    char rarr[4096];
+    if (json_get(buf, "static_routes", rarr, sizeof(rarr))) {
+        s->corp_route_n = 0;
+        const char *p = rarr;
+        const char *lim = rarr + strlen(rarr);
+        while (s->corp_route_n < MAX_CORP_ROUTES && (p = next_obj(p, lim)) != NULL) {
+            const char *e = find_obj_end(p);
+            if (!e) break;
+            char item[256];
+            size_t l = (size_t)(e - p + 1);
+            if (l >= sizeof(item)) l = sizeof(item) - 1;
+            memcpy(item, p, l);
+            item[l] = 0;
+            u60_corp_route_t *rt = &s->corp_routes[s->corp_route_n];
+            memset(rt, 0, sizeof(*rt));
+            if (json_get(item, "cidr", rt->cidr, sizeof(rt->cidr)) && rt->cidr[0] &&
+                json_get(item, "gw", rt->gw, sizeof(rt->gw)) && rt->gw[0]) {
+                rt->enabled = (int)json_get_int(item, "enabled", 0);
+                rt->active  = (int)json_get_int(item, "active", 0);
+                s->corp_route_n++;
+            }
+            p = e + 1;
+        }
+    }
+
     s->corp_refresh_pend_until = 0;
 }
 
@@ -2928,6 +2954,54 @@ void state_act_corp_probe(u60_state_t *s, uint32_t now_ms)
     run_bg("/usr/libexec/u60-corp-ctl probe");
 }
 
+void state_act_corp_route_save(u60_state_t *s, int idx, const char *cidr, const char *gw, int enabled, uint32_t now_ms)
+{
+    if (!s || !cidr || !cidr[0] || !gw || !gw[0]) return;
+    int en = enabled ? 1 : 0;
+    if (idx >= 0 && idx < s->corp_route_n) {
+        snprintf(s->corp_routes[idx].cidr, sizeof(s->corp_routes[idx].cidr), "%s", cidr);
+        snprintf(s->corp_routes[idx].gw, sizeof(s->corp_routes[idx].gw), "%s", gw);
+        s->corp_routes[idx].enabled = en;
+        s->corp_routes[idx].active = en ? s->corp_routes[idx].active : 0;
+    } else if (s->corp_route_n < MAX_CORP_ROUTES) {
+        u60_corp_route_t *rt = &s->corp_routes[s->corp_route_n++];
+        snprintf(rt->cidr, sizeof(rt->cidr), "%s", cidr);
+        snprintf(rt->gw, sizeof(rt->gw), "%s", gw);
+        rt->enabled = en;
+        rt->active = 0;
+    }
+    char sq_cidr[64], sq_gw[64], cmd[256];
+    shell_sq_escape(sq_cidr, sizeof(sq_cidr), cidr);
+    shell_sq_escape(sq_gw, sizeof(sq_gw), gw);
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-corp-ctl route-save %d %s %s %d",
+             idx, sq_cidr, sq_gw, en);
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_corp_route_toggle(u60_state_t *s, int idx, uint32_t now_ms)
+{
+    if (!s || idx < 0 || idx >= s->corp_route_n) return;
+    s->corp_routes[idx].enabled = !s->corp_routes[idx].enabled;
+    if (!s->corp_routes[idx].enabled) s->corp_routes[idx].active = 0;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-corp-ctl route-toggle %d", idx);
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_corp_route_del(u60_state_t *s, int idx, uint32_t now_ms)
+{
+    if (!s || idx < 0 || idx >= s->corp_route_n) return;
+    for (int i = idx; i < s->corp_route_n - 1; i++)
+        s->corp_routes[i] = s->corp_routes[i + 1];
+    s->corp_route_n--;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-corp-ctl route-del %d", idx);
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
 void state_act_chg_suspend_toggle(u60_state_t *s)
 {
     int next = (s->chg_policy == 2) ? 0 : 2;
@@ -3379,4 +3453,14 @@ void state_load_demo(u60_state_t *s)
     s->corp_rtt_peer_ms = 24;
     s->corp_rtt_core_ms = 25;
     s->corp_rtt_lan_ms = 28;
+    snprintf(s->corp_wan_gw, sizeof(s->corp_wan_gw), "10.0.0.254");
+    s->corp_route_n = 2;
+    snprintf(s->corp_routes[0].cidr, sizeof(s->corp_routes[0].cidr), "192.0.2.0/24");
+    snprintf(s->corp_routes[0].gw, sizeof(s->corp_routes[0].gw), "10.0.0.9");
+    s->corp_routes[0].enabled = 1;
+    s->corp_routes[0].active = 1;
+    snprintf(s->corp_routes[1].cidr, sizeof(s->corp_routes[1].cidr), "198.51.100.0/24");
+    snprintf(s->corp_routes[1].gw, sizeof(s->corp_routes[1].gw), "10.0.0.9");
+    s->corp_routes[1].enabled = 0;
+    s->corp_routes[1].active = 0;
 }
