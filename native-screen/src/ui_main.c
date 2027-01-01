@@ -4198,12 +4198,12 @@ static int draw_corp_cards(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms,
     /* Card 4: Routes-Only DHCP Mode Toggle (h=50) */
     gfx_glass_card(g, 10, y, 300, 50, 14, s->corp_routes_only);
     gfx_hit_add(g, 10, y, 300, 50, ACT_CORP_ROUTES_ONLY_TOGGLE, 0);
-    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 17, "仅下发私网路由", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 17, "仅转发私网流量", th->txt_main, 255, ALIGN_LEFT);
     if (s->corp_routes_only) {
-        snprintf(buf, sizeof(buf), "不下发默认网关 · 已聚合 %d 条", s->corp_dhcp_route_cnt);
+        snprintf(buf, sizeof(buf), "不抢设备外网 · 仅推送 %d 条私网网段", s->corp_dhcp_route_cnt);
         gfx_text_vcenter(g, FONT_UI, 10, 22, y + 35, buf, th->ok, 240, ALIGN_LEFT);
     } else {
-        gfx_text_vcenter(g, FONT_UI, 10, 22, y + 35, "默认经本机上网 · 开启仅下发私网", th->txt_muted, 225, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 10, 22, y + 35, "当前全部流量经本机 · 开启不抢外网", th->txt_muted, 225, ALIGN_LEFT);
     }
     gfx_ios_switch_busy(g, 256, y + 14, 42, 22, s->corp_routes_only, ro_busy, now_ms);
     y += 58;
@@ -8296,7 +8296,7 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
     case ACT_CORP_ROUTES_ONLY_TOGGLE: {
         int next = !s->corp_routes_only;
         state_act_corp_routes_only(s, next, now_ms);
-        show_toast(nv, next ? "已开启仅下发私网路由" : "已恢复默认网关下发", now_ms);
+        show_toast(nv, next ? "已开启：不抢外网，重连后仅走私网" : "已关闭：接入设备恢复经本机上网", now_ms);
         break;
     }
     case ACT_DNS_ADD:
