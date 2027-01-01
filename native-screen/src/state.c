@@ -414,6 +414,7 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->corp_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_probe_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_refresh_pend_until)) return 1;
+    if (ms_before(now_ms, s->corp_ro_pend_until)) return 1;
     if (ms_before(now_ms, s->st_cfg_pend_until)) return 1;
     if (s->st_running && s->st_phase <= 1) return 1;
     if (ms_before(now_ms, s->traf_pend_until)) return 1;
@@ -811,7 +812,7 @@ static uint64_t json_get_u64(const char *obj, const char *key, uint64_t def)
 
 static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
 {
-    static char buf[8192];
+    static char buf[12288];
     if (read_file_buf(CORP_CACHE, buf, sizeof(buf)) <= 10) return;
 
     s->corp_configured = (int)json_get_int(buf, "configured", s->corp_configured);
@@ -878,6 +879,39 @@ static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
                 s->corp_route_n++;
             }
             p = e + 1;
+        }
+    }
+
+    int new_ro = (int)json_get_int(buf, "routes_only", s->corp_routes_only);
+    if (ms_before(now_ms, s->corp_ro_pend_until) && new_ro != s->corp_ro_pend_val) {
+        /* Keep optimistic state until backend settles */
+    } else {
+        s->corp_routes_only = new_ro;
+        s->corp_ro_pend_until = 0;
+    }
+    s->corp_dhcp_route_cnt = (int)json_get_int(buf, "dhcp_route_cnt", s->corp_dhcp_route_cnt);
+
+    char darr[4096];
+    if (json_get(buf, "split_dns", darr, sizeof(darr))) {
+        s->corp_dns_n = 0;
+        const char *dp = darr;
+        const char *dlim = darr + strlen(darr);
+        while (s->corp_dns_n < MAX_CORP_DNS && (dp = next_obj(dp, dlim)) != NULL) {
+            const char *de = find_obj_end(dp);
+            if (!de) break;
+            char item[256];
+            size_t dl = (size_t)(de - dp + 1);
+            if (dl >= sizeof(item)) dl = sizeof(item) - 1;
+            memcpy(item, dp, dl);
+            item[dl] = 0;
+            u60_corp_dns_t *dn = &s->corp_dns[s->corp_dns_n];
+            memset(dn, 0, sizeof(*dn));
+            if (json_get(item, "domain", dn->domain, sizeof(dn->domain)) && dn->domain[0] &&
+                json_get(item, "dns", dn->dns, sizeof(dn->dns)) && dn->dns[0]) {
+                dn->enabled = (int)json_get_int(item, "enabled", 0);
+                s->corp_dns_n++;
+            }
+            dp = de + 1;
         }
     }
 
@@ -3002,6 +3036,62 @@ void state_act_corp_route_del(u60_state_t *s, int idx, uint32_t now_ms)
     run_bg(cmd);
 }
 
+void state_act_corp_routes_only(u60_state_t *s, int enable, uint32_t now_ms)
+{
+    if (!s) return;
+    s->corp_routes_only = enable ? 1 : 0;
+    s->corp_ro_pend_val = s->corp_routes_only;
+    s->corp_ro_pend_until = ms_deadline(now_ms, 8000);
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(s->corp_routes_only ? "/usr/libexec/u60-corp-ctl routes-only 1"
+                               : "/usr/libexec/u60-corp-ctl routes-only 0");
+}
+
+void state_act_corp_dns_save(u60_state_t *s, int idx, const char *domain, const char *dns_ip, int enabled, uint32_t now_ms)
+{
+    if (!s || !domain || !domain[0] || !dns_ip || !dns_ip[0]) return;
+    int en = enabled ? 1 : 0;
+    if (idx >= 0 && idx < s->corp_dns_n) {
+        snprintf(s->corp_dns[idx].domain, sizeof(s->corp_dns[idx].domain), "%s", domain);
+        snprintf(s->corp_dns[idx].dns, sizeof(s->corp_dns[idx].dns), "%s", dns_ip);
+        s->corp_dns[idx].enabled = en;
+    } else if (s->corp_dns_n < MAX_CORP_DNS) {
+        u60_corp_dns_t *dn = &s->corp_dns[s->corp_dns_n++];
+        snprintf(dn->domain, sizeof(dn->domain), "%s", domain);
+        snprintf(dn->dns, sizeof(dn->dns), "%s", dns_ip);
+        dn->enabled = en;
+    }
+    char sq_dom[96], sq_ip[64], cmd[288];
+    shell_sq_escape(sq_dom, sizeof(sq_dom), domain);
+    shell_sq_escape(sq_ip, sizeof(sq_ip), dns_ip);
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-corp-ctl dns-save %d %s %s %d",
+             idx, sq_dom, sq_ip, en);
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_corp_dns_toggle(u60_state_t *s, int idx, uint32_t now_ms)
+{
+    if (!s || idx < 0 || idx >= s->corp_dns_n) return;
+    s->corp_dns[idx].enabled = !s->corp_dns[idx].enabled;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-corp-ctl dns-toggle %d", idx);
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_corp_dns_del(u60_state_t *s, int idx, uint32_t now_ms)
+{
+    if (!s || idx < 0 || idx >= s->corp_dns_n) return;
+    for (int i = idx; i < s->corp_dns_n - 1; i++)
+        s->corp_dns[i] = s->corp_dns[i + 1];
+    s->corp_dns_n--;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-corp-ctl dns-del %d", idx);
+    g_last_corp_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
 void state_act_chg_suspend_toggle(u60_state_t *s)
 {
     int next = (s->chg_policy == 2) ? 0 : 2;
@@ -3463,4 +3553,13 @@ void state_load_demo(u60_state_t *s)
     snprintf(s->corp_routes[1].gw, sizeof(s->corp_routes[1].gw), "10.0.0.9");
     s->corp_routes[1].enabled = 0;
     s->corp_routes[1].active = 0;
+    s->corp_routes_only = 0;
+    s->corp_dhcp_route_cnt = 14;
+    s->corp_dns_n = 2;
+    snprintf(s->corp_dns[0].domain, sizeof(s->corp_dns[0].domain), "corp.example");
+    snprintf(s->corp_dns[0].dns, sizeof(s->corp_dns[0].dns), "192.0.2.1");
+    s->corp_dns[0].enabled = 1;
+    snprintf(s->corp_dns[1].domain, sizeof(s->corp_dns[1].domain), "lab.internal");
+    snprintf(s->corp_dns[1].dns, sizeof(s->corp_dns[1].dns), "10.0.0.1");
+    s->corp_dns[1].enabled = 0;
 }

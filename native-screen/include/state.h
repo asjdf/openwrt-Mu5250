@@ -122,6 +122,14 @@ typedef struct {
     int  active;
 } u60_corp_route_t;
 
+#define MAX_CORP_DNS 24
+
+typedef struct {
+    char domain[64];
+    char dns[20];
+    int  enabled;
+} u60_corp_dns_t;
+
 typedef struct {
     /* Modem & RF */
     int  registered;
@@ -362,6 +370,12 @@ typedef struct {
     int      corp_pend_val;
     u60_corp_route_t corp_routes[MAX_CORP_ROUTES];
     int      corp_route_n;
+    int      corp_routes_only;
+    int      corp_dhcp_route_cnt;
+    uint32_t corp_ro_pend_until;
+    int      corp_ro_pend_val;
+    u60_corp_dns_t corp_dns[MAX_CORP_DNS];
+    int      corp_dns_n;
 
     /* System */
     long uptime_sec;
@@ -554,6 +568,10 @@ void state_act_corp_probe(u60_state_t *s, uint32_t now_ms);
 void state_act_corp_route_save(u60_state_t *s, int idx, const char *cidr, const char *gw, int enabled, uint32_t now_ms);
 void state_act_corp_route_toggle(u60_state_t *s, int idx, uint32_t now_ms);
 void state_act_corp_route_del(u60_state_t *s, int idx, uint32_t now_ms);
+void state_act_corp_routes_only(u60_state_t *s, int enable, uint32_t now_ms);
+void state_act_corp_dns_save(u60_state_t *s, int idx, const char *domain, const char *dns_ip, int enabled, uint32_t now_ms);
+void state_act_corp_dns_toggle(u60_state_t *s, int idx, uint32_t now_ms);
+void state_act_corp_dns_del(u60_state_t *s, int idx, uint32_t now_ms);
 void state_act_chg_suspend_toggle(u60_state_t *s);
 void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);

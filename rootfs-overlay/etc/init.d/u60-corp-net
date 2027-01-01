@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+START=60
+STOP=50
+
+start() {
+	[ -x /usr/libexec/u60-corp-ctl ] && /usr/libexec/u60-corp-ctl boot-apply >/dev/null 2>&1 || :
+}

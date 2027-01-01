@@ -10,13 +10,19 @@ RTT_FILE="/tmp/u60-scr-corp.rtt"
 LOCK_FILE="/tmp/u60-corp-ctl.lock"
 CONF_FILE="/etc/u60-corp.conf"
 ROUTES_FILE="/etc/u60-corp-routes.conf"
+DNS_FILE="/etc/u60-split-dns.conf"
+DHCP_HASH_FILE="/tmp/u60-corp-dhcp-routes.hash"
+DHCP_AGG="/usr/libexec/u60-corp-dhcp-routes.uc"
 ROUTE_PROTO="66"
 MAX_ROUTES=24
+MAX_DNS=24
 LAN_TARGET_CFG=""
+ROUTES_ONLY_CFG="0"
 if [ -r "$CONF_FILE" ]; then
 	while IFS='=' read -r k v; do
 		case "$k" in
 			LAN_TARGET) LAN_TARGET_CFG="$v" ;;
+			ROUTES_ONLY) [ "$v" = "1" ] && ROUTES_ONLY_CFG="1" || ROUTES_ONLY_CFG="0" ;;
 		esac
 	done < "$CONF_FILE"
 fi
@@ -150,9 +156,334 @@ get_wg_peer_and_rid() {
 	fi
 }
 
+set_conf_kv() {
+	_k="$1"
+	_v="$2"
+	_tmp="${CONF_FILE}.tmp.$$"
+	_found=0
+	: > "$_tmp"
+	if [ -r "$CONF_FILE" ]; then
+		while IFS= read -r _line || [ -n "$_line" ]; do
+			case "$_line" in
+				"${_k}="*)
+					printf '%s=%s\n' "$_k" "$_v" >> "$_tmp"
+					_found=1
+					;;
+				*)
+					printf '%s\n' "$_line" >> "$_tmp"
+					;;
+			esac
+		done < "$CONF_FILE"
+	fi
+	[ "$_found" = "1" ] || printf '%s=%s\n' "$_k" "$_v" >> "$_tmp"
+	chmod 0644 "$_tmp"
+	mv -f "$_tmp" "$CONF_FILE"
+}
+
+get_dnsmasq_conf_dir() {
+	_cid="$(uci -q show 'dhcp.@dnsmasq[0]' 2>/dev/null | awk 'NR==1 {split($0, c, /[.=]/); print c[2]}')"
+	if [ -n "$_cid" ] && [ -f "/tmp/etc/dnsmasq.conf.${_cid}" ]; then
+		_dir="$(awk -F '=' '/^conf-dir=/ {print $2; exit}' "/tmp/etc/dnsmasq.conf.${_cid}")"
+		if [ -n "$_dir" ]; then
+			printf '%s\n' "$_dir"
+			return 0
+		fi
+	fi
+	printf '%s\n' "/tmp/dnsmasq.d"
+}
+
+restart_dnsmasq() {
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || /etc/init.d/dnsmasq reload >/dev/null 2>&1 || :
+}
+
+normalize_domain() {
+	awk -v raw="${1:-}" 'BEGIN {
+		d = tolower(raw)
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", d)
+		if (substr(d, 1, 2) == "*." || substr(d, 1, 2) == "+.") d = substr(d, 3)
+		while (substr(d, 1, 1) == ".") d = substr(d, 2)
+		while (length(d) > 0 && substr(d, length(d), 1) == ".") d = substr(d, 1, length(d) - 1)
+		if (length(d) < 2 || length(d) > 63) exit 1
+		if (d !~ /^[a-z0-9.-]+$/) exit 1
+		if (index(d, "..") > 0) exit 1
+		n = split(d, parts, ".")
+		for (i = 1; i <= n; i++) {
+			L = length(parts[i])
+			if (L < 1 || L > 63) exit 1
+			if (substr(parts[i], 1, 1) == "-" || substr(parts[i], L, 1) == "-") exit 1
+		}
+		if (n == 1 && d !~ /^[a-z]+$/) exit 1
+		printf "%s\n", d
+	}'
+}
+
+sync_oc_bypass() {
+	command -v nft >/dev/null 2>&1 || return 0
+	nft list set inet fw4 u60_static_bypass >/dev/null 2>&1 || return 0
+	_elems=""
+	if [ -r "$ROUTES_FILE" ]; then
+		while IFS='|' read -r _en _cidr _gw || [ -n "${_en:-}" ]; do
+			case "${_en:-}" in ''|'#'*) continue ;; esac
+			[ "${_en:-0}" = "1" ] || continue
+			_nc="$(normalize_cidr "${_cidr:-}" 2>/dev/null)" || continue
+			if [ -n "$_elems" ]; then _elems="${_elems}, ${_nc}"; else _elems="$_nc"; fi
+		done < "$ROUTES_FILE"
+	fi
+	if [ -d "/sys/class/net/$IFACE" ]; then
+		_extra="$(ip -4 route show dev "$IFACE" 2>/dev/null | awk '{
+			c = $1
+			if (c == "default" || c == "0.0.0.0/0") next
+			if (c ~ /^10\./ || c ~ /^192\.168\./) next
+			if (c ~ /^172\.(1[6-9]|2[0-9]|3[0-1])\./) next
+			print c
+		}')"
+		for _ec in $_extra; do
+			_nc="$(normalize_cidr "$_ec" 2>/dev/null)" || continue
+			case ", $_elems," in
+				*", ${_nc},"*) ;;
+				*) if [ -n "$_elems" ]; then _elems="${_elems}, ${_nc}"; else _elems="$_nc"; fi ;;
+			esac
+		done
+	fi
+	nft flush set inet fw4 u60_static_bypass 2>/dev/null || return 0
+	if [ -n "$_elems" ]; then
+		nft add element inet fw4 u60_static_bypass "{ $_elems }" 2>/dev/null || :
+	fi
+}
+
+apply_dhcp_routes() {
+	_force="${1:-0}"
+	_dir="$(get_dnsmasq_conf_dir)"
+	mkdir -p "$_dir" 2>/dev/null || :
+	_target="${_dir}/80-u60-routes-only.conf"
+
+	if [ "$ROUTES_ONLY_CFG" != "1" ]; then
+		_changed=0
+		if [ -f "$_target" ]; then
+			rm -f "$_target"
+			_changed=1
+		fi
+		rm -f "$DHCP_HASH_FILE" 2>/dev/null || :
+		if [ "$(uci -q get dhcp.lan.ra 2>/dev/null || :)" = "disabled" ]; then
+			uci -q set dhcp.lan.ra='server'
+			uci -q set dhcp.lan.dhcpv6='server'
+			uci -q commit dhcp 2>/dev/null || :
+			/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
+		fi
+		[ "$_changed" = "1" ] && restart_dnsmasq
+		return 0
+	fi
+
+	[ -x "$DHCP_AGG" ] || return 0
+	_lan_cidr="$(ip -4 addr show dev br-lan 2>/dev/null | awk '/inet /{print $2; exit}')"
+	[ -n "$_lan_cidr" ] || _lan_cidr="192.168.0.0/24"
+	_lan_ip="${_lan_cidr%%/*}"
+	[ -n "$_lan_ip" ] || _lan_ip="192.168.0.1"
+
+	_cand="/tmp/.u60-dhcp-cand.$$"
+	: > "$_cand"
+	if [ -d "/sys/class/net/$IFACE" ]; then
+		ip -4 route show dev "$IFACE" 2>/dev/null | awk '{print $1}' >> "$_cand"
+	fi
+	if [ -r "$ROUTES_FILE" ]; then
+		while IFS='|' read -r _en _cidr _gw || [ -n "${_en:-}" ]; do
+			case "${_en:-}" in ''|'#'*) continue ;; esac
+			[ "${_en:-0}" = "1" ] || continue
+			printf '%s\n' "$_cidr" >> "$_cand"
+		done < "$ROUTES_FILE"
+	fi
+	_rid="$(ip -4 addr show dev lo 2>/dev/null | awk '/inet / && $2 !~ /^127\./ {split($2,a,"/"); print a[1]; exit}')"
+	[ -n "$_rid" ] && printf '%s/32\n' "$_rid" >> "$_cand"
+
+	_agg_out="$("$DHCP_AGG" "$_lan_ip" "$_lan_cidr" 248 < "$_cand" 2>/dev/null || :)"
+	rm -f "$_cand"
+	_meta="$(printf '%s\n' "$_agg_out" | sed -n '1p')"
+	_payload="$(printf '%s\n' "$_agg_out" | sed -n '2p')"
+	_cnt="$(printf '%s' "$_meta" | awk '{print $1}')"
+	_cnt="$(num_or_def "$_cnt" 0)"
+
+	_tmp="/tmp/.u60-routes-only.conf.$$"
+	{
+		printf '# Managed by u60-corp-ctl (routes-only mode)\n'
+		printf 'dhcp-option=tag:lan,3\n'
+		if [ -n "$_payload" ]; then
+			printf 'dhcp-option=tag:lan,121,%s\n' "$_payload"
+			printf 'dhcp-option=tag:lan,249,%s\n' "$_payload"
+		fi
+	} > "$_tmp"
+
+	if command -v dnsmasq >/dev/null 2>&1; then
+		if ! dnsmasq --test --conf-file="$_tmp" >/dev/null 2>&1; then
+			rm -f "$_tmp"
+			return 1
+		fi
+	fi
+
+	_changed=0
+	if [ ! -f "$_target" ] || ! cmp -s "$_tmp" "$_target"; then
+		chmod 0644 "$_tmp"
+		mv -f "$_tmp" "$_target"
+		_changed=1
+	else
+		rm -f "$_tmp"
+	fi
+	printf '%d\n' "$_cnt" > "$DHCP_HASH_FILE"
+
+	if [ "$(uci -q get dhcp.lan.ra 2>/dev/null || :)" != "disabled" ] || 	   [ "$(uci -q get dhcp.lan.dhcpv6 2>/dev/null || :)" != "disabled" ]; then
+		uci -q set dhcp.lan.ra='disabled'
+		uci -q set dhcp.lan.dhcpv6='disabled'
+		uci -q commit dhcp 2>/dev/null || :
+		/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
+	fi
+	if [ "$_changed" = "1" ] || [ "$_force" = "1" ]; then
+		restart_dnsmasq
+	fi
+}
+
+apply_split_dns() {
+	_dir="$(get_dnsmasq_conf_dir)"
+	mkdir -p "$_dir" 2>/dev/null || :
+	_target="${_dir}/90-u60-split-dns.conf"
+	_tmp="/tmp/.u60-split-dns.conf.$$"
+	_any=0
+	printf '# Managed by u60-corp-ctl (split-dns)\n' > "$_tmp"
+	if [ -r "$DNS_FILE" ]; then
+		_cnt=0
+		while IFS='|' read -r _en _dom _ip || [ -n "${_en:-}" ]; do
+			case "${_en:-}" in ''|'#'*) continue ;; esac
+			[ "$_cnt" -lt "$MAX_DNS" ] || break
+			_cnt=$((_cnt + 1))
+			[ "${_en:-0}" = "1" ] || continue
+			_nd="$(normalize_domain "${_dom:-}" 2>/dev/null)" || continue
+			valid_ipv4 "${_ip:-}" 2>/dev/null || continue
+			case "$_ip" in 0.*|127.*) continue ;; esac
+			printf 'server=/%s/%s\nrebind-domain-ok=/%s/\n' "$_nd" "$_ip" "$_nd" >> "$_tmp"
+			_any=1
+		done < "$DNS_FILE"
+	fi
+
+	if [ "$_any" = "0" ]; then
+		rm -f "$_tmp"
+		if [ -f "$_target" ]; then
+			rm -f "$_target"
+			restart_dnsmasq
+		fi
+		return 0
+	fi
+
+	if command -v dnsmasq >/dev/null 2>&1; then
+		if ! dnsmasq --test --conf-file="$_tmp" >/dev/null 2>&1; then
+			rm -f "$_tmp"
+			return 1
+		fi
+	fi
+
+	if [ ! -f "$_target" ] || ! cmp -s "$_tmp" "$_target"; then
+		chmod 0644 "$_tmp"
+		mv -f "$_tmp" "$_target"
+		restart_dnsmasq
+	else
+		rm -f "$_tmp"
+	fi
+}
+
+dns_save() {
+	_idx="$(num_or_def "${1:-}" -1)"
+	_raw_dom="${2:-}"
+	_ip="${3:-}"
+	_en="${4:-1}"
+	[ "$_en" = "0" ] || _en="1"
+	_nd="$(normalize_domain "$_raw_dom" 2>/dev/null)" || { echo "invalid domain" >&2; exit 1; }
+	valid_ipv4 "$_ip" 2>/dev/null || { echo "invalid dns ip" >&2; exit 1; }
+	case "$_ip" in 0.*|127.*) echo "invalid dns ip" >&2; exit 1 ;; esac
+
+	_tmp="${DNS_FILE}.tmp.$$"
+	: > "$_tmp"
+	_i=0
+	_replaced=0
+	if [ -r "$DNS_FILE" ]; then
+		while IFS='|' read -r _le _ld _li || [ -n "${_le:-}" ]; do
+			case "${_le:-}" in ''|'#'*) continue ;; esac
+			[ "$_i" -lt "$MAX_DNS" ] || break
+			if [ "$_idx" = "$_i" ]; then
+				printf '%s|%s|%s\n' "$_en" "$_nd" "$_ip" >> "$_tmp"
+				_replaced=1
+			else
+				printf '%s|%s|%s\n' "$_le" "$_ld" "$_li" >> "$_tmp"
+			fi
+			_i=$((_i + 1))
+		done < "$DNS_FILE"
+	fi
+	if [ "$_idx" -lt 0 ] || [ "$_replaced" -eq 0 ]; then
+		if [ "$_i" -ge "$MAX_DNS" ]; then
+			rm -f "$_tmp"
+			echo "max dns rules reached" >&2
+			exit 1
+		fi
+		printf '%s|%s|%s\n' "$_en" "$_nd" "$_ip" >> "$_tmp"
+	fi
+	chmod 0644 "$_tmp"
+	mv -f "$_tmp" "$DNS_FILE"
+	apply_split_dns
+	collect_status
+}
+
+dns_toggle() {
+	_idx="$(num_or_def "${1:-}" -1)"
+	[ "$_idx" -ge 0 ] || { echo "invalid index" >&2; exit 1; }
+	[ -r "$DNS_FILE" ] || { collect_status; return 0; }
+	_tmp="${DNS_FILE}.tmp.$$"
+	: > "$_tmp"
+	_i=0
+	while IFS='|' read -r _le _ld _li || [ -n "${_le:-}" ]; do
+		case "${_le:-}" in ''|'#'*) continue ;; esac
+		[ "$_i" -lt "$MAX_DNS" ] || break
+		if [ "$_i" = "$_idx" ]; then
+			if [ "${_le:-0}" = "1" ]; then _ne="0"; else _ne="1"; fi
+			printf '%s|%s|%s\n' "$_ne" "$_ld" "$_li" >> "$_tmp"
+		else
+			printf '%s|%s|%s\n' "$_le" "$_ld" "$_li" >> "$_tmp"
+		fi
+		_i=$((_i + 1))
+	done < "$DNS_FILE"
+	chmod 0644 "$_tmp"
+	mv -f "$_tmp" "$DNS_FILE"
+	apply_split_dns
+	collect_status
+}
+
+dns_del() {
+	_idx="$(num_or_def "${1:-}" -1)"
+	[ "$_idx" -ge 0 ] || { echo "invalid index" >&2; exit 1; }
+	[ -r "$DNS_FILE" ] || { collect_status; return 0; }
+	_tmp="${DNS_FILE}.tmp.$$"
+	: > "$_tmp"
+	_i=0
+	while IFS='|' read -r _le _ld _li || [ -n "${_le:-}" ]; do
+		case "${_le:-}" in ''|'#'*) continue ;; esac
+		[ "$_i" -lt "$MAX_DNS" ] || break
+		if [ "$_i" != "$_idx" ]; then
+			printf '%s|%s|%s\n' "$_le" "$_ld" "$_li" >> "$_tmp"
+		fi
+		_i=$((_i + 1))
+	done < "$DNS_FILE"
+	chmod 0644 "$_tmp"
+	mv -f "$_tmp" "$DNS_FILE"
+	apply_split_dns
+	collect_status
+}
+
+routes_only_toggle() {
+	_val="${1:-0}"
+	[ "$_val" = "1" ] && ROUTES_ONLY_CFG="1" || ROUTES_ONLY_CFG="0"
+	set_conf_kv "ROUTES_ONLY" "$ROUTES_ONLY_CFG"
+	apply_dhcp_routes 1
+	collect_status
+}
+
 apply_static_routes() {
 	ip route flush proto "$ROUTE_PROTO" 2>/dev/null || :
-	[ -r "$ROUTES_FILE" ] || return 0
+	[ -r "$ROUTES_FILE" ] || { sync_oc_bypass; [ "$ROUTES_ONLY_CFG" = "1" ] && apply_dhcp_routes 0 || :; return 0; }
 	get_wg_peer_and_rid
 	_cnt=0
 	while IFS='|' read -r _en _cidr _gw || [ -n "${_en:-}" ]; do
@@ -191,6 +522,8 @@ apply_static_routes() {
 			ip route replace "$_nc" via "$_gw" proto "$ROUTE_PROTO" metric 20 2>/dev/null || :
 		fi
 	done < "$ROUTES_FILE"
+	sync_oc_bypass
+	[ "$ROUTES_ONLY_CFG" = "1" ] && apply_dhcp_routes 0 || :
 }
 
 route_save() {
@@ -426,7 +759,34 @@ collect_status() {
 		done < "$ROUTES_FILE"
 	fi
 
-	_json="$(printf '{"configured":%d,"wg_up":%d,"bird_up":%d,"router_id":"%s","local_ip":"%s","peer_ip":"%s","endpoint":"%s","wan_gw":"%s","handshake_age":%d,"rx_bytes":%s,"tx_bytes":%s,"ospf_state":"%s","ospf_nbr":"%s","bgp_state":"%s","bgp_nbr":"%s","bgp_asn":"%s","bgp_imported":%d,"bgp_preferred":%d,"kernel_routes":%d,"snat_pkts":%s,"snat_ip":"%s","lan_target":"%s","rtt_peer_ms":%d,"rtt_core_ms":%d,"rtt_lan_ms":%d,"probe_ts":%d,"static_route_cnt":%d,"static_routes":[%s],"ts":%d}\n' \
+	routes_only=0
+	dhcp_route_cnt=0
+	if [ "$ROUTES_ONLY_CFG" = "1" ]; then
+		routes_only=1
+		apply_dhcp_routes 0 >/dev/null 2>&1 || :
+		dhcp_route_cnt="$(num_or_def "$(cat "$DHCP_HASH_FILE" 2>/dev/null)" 0)"
+	fi
+
+	split_dns_cnt=0
+	split_dns_json=""
+	if [ -r "$DNS_FILE" ]; then
+		while IFS='|' read -r _de _dd _di || [ -n "${_de:-}" ]; do
+			case "${_de:-}" in ''|'#'*) continue ;; esac
+			[ "$split_dns_cnt" -lt "$MAX_DNS" ] || break
+			_den=0
+			[ "${_de:-0}" = "1" ] && _den=1
+			_ditem="$(printf '{"domain":"%s","dns":"%s","enabled":%d}' \
+				"$(json_esc "$_dd")" "$(json_esc "$_di")" "$_den")"
+			if [ -n "$split_dns_json" ]; then
+				split_dns_json="${split_dns_json},${_ditem}"
+			else
+				split_dns_json="$_ditem"
+			fi
+			split_dns_cnt=$((split_dns_cnt + 1))
+		done < "$DNS_FILE"
+	fi
+
+	_json="$(printf '{"configured":%d,"wg_up":%d,"bird_up":%d,"router_id":"%s","local_ip":"%s","peer_ip":"%s","endpoint":"%s","wan_gw":"%s","handshake_age":%d,"rx_bytes":%s,"tx_bytes":%s,"ospf_state":"%s","ospf_nbr":"%s","bgp_state":"%s","bgp_nbr":"%s","bgp_asn":"%s","bgp_imported":%d,"bgp_preferred":%d,"kernel_routes":%d,"snat_pkts":%s,"snat_ip":"%s","lan_target":"%s","rtt_peer_ms":%d,"rtt_core_ms":%d,"rtt_lan_ms":%d,"probe_ts":%d,"routes_only":%d,"dhcp_route_cnt":%d,"static_route_cnt":%d,"static_routes":[%s],"split_dns_cnt":%d,"split_dns":[%s],"ts":%d}\n' \
 		"$configured" "$wg_up" "$bird_up" \
 		"$(json_esc "$router_id")" "$(json_esc "$local_ip")" "$(json_esc "$peer_ip")" "$(json_esc "$endpoint")" "$(json_esc "$wan_gw")" \
 		"$hs_age" "$rx_bytes" "$tx_bytes" \
@@ -434,7 +794,7 @@ collect_status() {
 		"$(json_esc "$bgp_state")" "$(json_esc "$bgp_nbr")" "$(json_esc "$bgp_asn")" \
 		"$bgp_imported" "$bgp_preferred" "$kernel_routes" \
 		"$snat_pkts" "$(json_esc "$snat_ip")" "$(json_esc "$lan_target")" \
-		"$rtt_peer" "$rtt_core" "$rtt_lan" "$probe_ts" "$static_route_cnt" "$static_routes_json" "$now_s")"
+		"$rtt_peer" "$rtt_core" "$rtt_lan" "$probe_ts" "$routes_only" "$dhcp_route_cnt" "$static_route_cnt" "$static_routes_json" "$split_dns_cnt" "$split_dns_json" "$now_s")"
 
 	printf '%s\n' "$_json" > "${OUT}.tmp" && mv -f "${OUT}.tmp" "$OUT"
 	printf '%s\n' "$_json"
@@ -518,8 +878,40 @@ case "$ACTION" in
 		flock -w 10 9 || exit 0
 		route_del "${2:--1}"
 		;;
+	routes-only)
+		flock -w 10 9 || exit 0
+		routes_only_toggle "${2:-0}"
+		;;
+	oc-sync-bypass)
+		sync_oc_bypass
+		;;
+	dns-apply)
+		flock -w 10 9 || exit 0
+		apply_split_dns
+		collect_status
+		;;
+	dns-save)
+		flock -w 10 9 || exit 0
+		dns_save "${2:--1}" "${3:-}" "${4:-}" "${5:-1}"
+		;;
+	dns-toggle)
+		flock -w 10 9 || exit 0
+		dns_toggle "${2:--1}"
+		;;
+	dns-del)
+		flock -w 10 9 || exit 0
+		dns_del "${2:--1}"
+		;;
+	boot-apply)
+		flock -w 15 9 || exit 0
+		apply_static_routes
+		apply_split_dns
+		apply_dhcp_routes 0
+		sync_oc_bypass
+		collect_status
+		;;
 	*)
-		echo "usage: $0 {status|probe|toggle <1|0>|routes-apply|route-save <idx> <cidr> <gw> <en>|route-toggle <idx>|route-del <idx>}" >&2
+		echo "usage: $0 {status|probe|toggle <1|0>|routes-apply|route-save|route-toggle|route-del|routes-only <1|0>|oc-sync-bypass|dns-apply|dns-save|dns-toggle|dns-del|boot-apply}" >&2
 		exit 1
 		;;
 esac

@@ -103,6 +103,8 @@ for h in $(nft -a list chain inet fw4 mangle_prerouting 2>/dev/null | awk '/jump
    nft delete rule inet fw4 mangle_prerouting handle "$h" 2>/dev/null || true
 done
 
+nft add set inet fw4 u60_static_bypass '{ type ipv4_addr; flags interval; auto-merge; }' 2>/dev/null || true
+[ -x /usr/libexec/u60-corp-ctl ] && /usr/libexec/u60-corp-ctl oc-sync-bypass >/dev/null 2>&1 || true
 nft add chain inet fw4 openclash_mangle 2>/dev/null || true
 nft flush chain inet fw4 openclash_mangle
 
@@ -115,6 +117,7 @@ nft 'add rule inet fw4 openclash_mangle ip daddr @localnetwork counter return'
 nft 'add rule inet fw4 openclash_mangle ct direction reply counter return'
 # Never TPROXY DNS port 53 (handled cleanly by dstnat / dnsmasq -> Mihomo :7874)
 nft 'add rule inet fw4 openclash_mangle meta l4proto { tcp, udp } th dport 53 counter return'
+nft list set inet fw4 u60_static_bypass >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle ip daddr @u60_static_bypass counter return comment "U60 Static Route Bypass"'
 if [ "$proxy_mode" = "direct" ]; then
    nft 'add rule inet fw4 openclash_mangle ip daddr { 1.0.0.1, 1.1.1.1, 8.8.4.4, 8.8.8.8, 9.9.9.9 } th dport { 443, 853 } counter return comment "OpenClash Direct DoH/DoT Bypass"' 2>/dev/null || true
 fi
@@ -170,6 +173,7 @@ if [ "$router_self_proxy" = "1" ] || { [ "$enable_redirect_dns" != "2" ] && [ "$
    nft 'add rule inet fw4 openclash_mangle_output ip daddr @localnetwork counter return'
    nft 'add rule inet fw4 openclash_mangle_output ct direction reply counter return'
    nft 'add rule inet fw4 openclash_mangle_output meta l4proto { tcp, udp } th dport 53 counter return'
+   nft list set inet fw4 u60_static_bypass >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle_output ip daddr @u60_static_bypass counter return comment "U60 Static Route Bypass"'
    nft list set inet fw4 wan_ac_black_ips >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle_output ip daddr @wan_ac_black_ips counter return'
    nft list set inet fw4 wan_ac_black_ports >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle_output th dport @wan_ac_black_ports counter return'
 
