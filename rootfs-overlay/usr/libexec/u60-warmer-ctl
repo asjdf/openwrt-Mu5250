@@ -12,13 +12,13 @@ ACTION="${1:-status}"
 
 set_defaults() {
 	MODE="power"
-	TARGET_W="4.5"
+	TARGET_W="5.5"
 	TARGET_TEMP_C="38"
 	DUR_MIN="30"
 	CORES="4"
-	WORKLOAD="balanced"
+	WORKLOAD="neon"
 	MAX_BAT_C="42"
-	MAX_CPU_C="78"
+	MAX_CPU_C="85"
 	MIN_BAT_PCT="20"
 	USB_ONLY="0"
 	KEEP_AWAKE="1"
@@ -29,10 +29,10 @@ clamp_all() {
 		power|temp) ;;
 		*) MODE="power" ;;
 	esac
-	TARGET_W="$(awk -v x="${TARGET_W:-4.5}" 'BEGIN {
-		if (x + 0 != x) x = 4.5
+	TARGET_W="$(awk -v x="${TARGET_W:-5.5}" 'BEGIN {
+		if (x + 0 != x) x = 5.5
 		if (x < 3.0) x = 3.0
-		if (x > 8.0) x = 8.0
+		if (x > 10.0) x = 10.0
 		printf "%.1f", x
 	}')"
 	case "${DUR_MIN:-30}" in
@@ -43,9 +43,9 @@ clamp_all() {
 		1|2|3|4) ;;
 		*) CORES="4" ;;
 	esac
-	case "${WORKLOAD:-balanced}" in
-		eco|balanced|neon) ;;
-		*) WORKLOAD="balanced" ;;
+	case "${WORKLOAD:-neon}" in
+		eco|balanced|neon|turbo) ;;
+		*) WORKLOAD="neon" ;;
 	esac
 	case "${MAX_BAT_C:-42}" in
 		38|40|42|44) ;;
@@ -59,14 +59,14 @@ clamp_all() {
 			}')"
 			;;
 	esac
-	case "${MAX_CPU_C:-78}" in
-		65|72|78|82) ;;
+	case "${MAX_CPU_C:-85}" in
+		70|78|85|90) ;;
 		*)
-			MAX_CPU_C="$(awk -v v="${MAX_CPU_C:-78}" 'BEGIN {
-				if (v + 0 != v) v = 78
+			MAX_CPU_C="$(awk -v v="${MAX_CPU_C:-85}" 'BEGIN {
+				if (v + 0 != v) v = 85
 				v = int(v)
-				if (v < 60) v = 60
-				if (v > 82) v = 82
+				if (v < 65) v = 65
+				if (v > 90) v = 90
 				print v
 			}')"
 			;;

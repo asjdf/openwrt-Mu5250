@@ -3957,16 +3957,19 @@ static int draw_sub_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, 
     }
     gfx_fill_rect(g, 22, y + 78, 276, 1, pill_bg, div_a);
     gfx_text_vcenter(g, FONT_UI, 12, 22, y + 95, "发热强度（计算引擎）", th->txt_main, 255, ALIGN_LEFT);
-    static const char *const wl_lbls[3] = { "柔和", "均衡", "强力 NEON" };
-    for (int i = 0; i < 3; i++) {
-        int bx = 22 + i * 94;
+    gfx_text_vcenter(g, FONT_UI, 10, 298, y + 95, "极热含内存满载", th->txt_muted, 225, ALIGN_RIGHT);
+    static const char *const wl_lbls[4] = { "柔和", "均衡", "强力", "极热" };
+    gfx_col_t hot_c = RGB(239, 68, 68);
+    for (int i = 0; i < 4; i++) {
+        int bx = 21 + i * 71;
         int on = (s->warmer_workload == i);
-        gfx_round_rect(g, bx, y + 112, 88, 32, 9,
-                       on ? warm_c : pill_bg, on ? 235 : pill_a,
-                       on ? warm_c : pill_bg, on ? 255 : pill_ba);
-        gfx_text_vcenter(g, FONT_UI, 11, bx + 44, y + 128, wl_lbls[i],
+        gfx_col_t ac = (i == 3) ? hot_c : warm_c;
+        gfx_round_rect(g, bx, y + 112, 65, 32, 9,
+                       on ? ac : pill_bg, on ? 235 : pill_a,
+                       on ? ac : pill_bg, on ? 255 : pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 11, bx + 32, y + 128, wl_lbls[i],
                          on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
-        gfx_hit_add(g, bx, y + 110, 88, 36, ACT_WARMER_WORKLOAD, i);
+        gfx_hit_add(g, bx, y + 110, 65, 36, ACT_WARMER_WORKLOAD, i);
     }
 
     /* Card 2: Thermal Safety Limits (y=230, h=154) */
@@ -3987,8 +3990,8 @@ static int draw_sub_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, 
     }
     gfx_fill_rect(g, 22, y + 78, 276, 1, pill_bg, div_a);
     gfx_text_vcenter(g, FONT_UI, 12, 22, y + 95, "芯片最高温度（到达自动停止）", th->txt_main, 255, ALIGN_LEFT);
-    static const int mc_vals[4] = { 65, 72, 78, 82 };
-    static const char *const mc_lbls[4] = { "65°C", "72°C", "78°C", "82°C" };
+    static const int mc_vals[4] = { 70, 78, 85, 90 };
+    static const char *const mc_lbls[4] = { "70°C", "78°C", "85°C", "90°C" };
     for (int i = 0; i < 4; i++) {
         int bx = 21 + i * 71;
         int on = (s->warmer_max_cpu_c == mc_vals[i]);
@@ -4977,7 +4980,7 @@ static void draw_page_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
         gfx_text_vcenter(g, FONT_UI, 10, tx + 44, y + 88, tl[i], th->txt_muted, 225, ALIGN_CENTER);
         gfx_col_t vc = th->txt_main;
         if (i == 0 && s->warmer_bat_c >= s->warmer_max_bat_c - 2) vc = th->warn;
-        if (i == 1 && s->warmer_cpu_c >= s->warmer_max_cpu_c - 6) vc = th->warn;
+        if (i == 1 && s->warmer_cpu_c >= s->warmer_max_cpu_c - 5) vc = th->warn;
         gfx_text_vcenter(g, (i == 2 && (!s->warmer_running || s->warmer_dur_min == 0)) ? FONT_UI : FONT_NUM,
                          13, tx + 44, y + 105, tv[i], vc, 255, ALIGN_CENTER);
     }
@@ -5009,8 +5012,8 @@ static void draw_page_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
     gfx_text_vcenter(g, FONT_NUM, 12, 262, y + 67, temp_mode ? "+ 1°C" : "+ 0.5W", th->txt_main, 255, ALIGN_CENTER);
     gfx_hit_add(g, 226, y + 46, 72, 42, ACT_WARMER_POWER_STEP, 1);
 
-    static const double pw_vals[4] = { 3.5, 4.5, 5.5, 7.0 };
-    static const char *const pw_lbls[4] = { "3.5W", "4.5W", "5.5W", "7.0W" };
+    static const double pw_vals[4] = { 3.5, 5.0, 6.5, 8.0 };
+    static const char *const pw_lbls[4] = { "3.5W", "5.0W", "6.5W", "8.0W" };
     static const int tp_vals[4] = { 34, 37, 39, 41 };
     static const char *const tp_lbls[4] = { "34°C", "37°C", "39°C", "41°C" };
     for (int i = 0; i < 4; i++) {
@@ -5035,7 +5038,8 @@ static void draw_page_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
     gfx_glass_card(g, 10, y, 300, 86, 16, 0);
     gfx_text_vcenter(g, FONT_UI, 12, 22, y + 16, "定时关闭", th->txt_main, 255, ALIGN_LEFT);
     const char *wl_short = (s->warmer_workload == 0) ? "柔和"
-                         : (s->warmer_workload == 2 ? "强力NEON" : "均衡");
+                         : (s->warmer_workload == 1 ? "均衡"
+                         : (s->warmer_workload == 3 ? "极热烤机" : "强力NEON"));
     if (s->warmer_usb_only)
         snprintf(buf, sizeof(buf), "%d核 · %s · 仅插电", s->warmer_cores, wl_short);
     else
@@ -5058,11 +5062,14 @@ static void draw_page_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
 
     /* Row 4: Workload Quick Cycle & Advanced Config (y=412, h=42) */
     y = 412;
-    int is_neon = (s->warmer_workload == 2);
+    int is_neon  = (s->warmer_workload == 2);
+    int is_turbo = (s->warmer_workload == 3);
     const char *wb_lbl = (s->warmer_workload == 0) ? "强度：柔和"
-                       : (is_neon ? "强度：强力" : "强度：均衡");
-    gfx_glass_card(g, 10, y, 146, 42, 13, is_neon);
-    gfx_text_vcenter(g, FONT_UI, 12, 83, y + 21, wb_lbl, is_neon ? warm_c : th->txt_main, 255, ALIGN_CENTER);
+                       : (s->warmer_workload == 1 ? "强度：均衡"
+                       : (is_turbo ? "强度：极热" : "强度：强力"));
+    gfx_col_t wb_c = is_turbo ? RGB(239, 68, 68) : (is_neon ? warm_c : th->txt_main);
+    gfx_glass_card(g, 10, y, 146, 42, 13, is_neon || is_turbo);
+    gfx_text_vcenter(g, FONT_UI, 12, 83, y + 21, wb_lbl, wb_c, 255, ALIGN_CENTER);
     gfx_hit_add(g, 10, y, 146, 42, ACT_WARMER_WORKLOAD_CYCLE, 0);
 
     gfx_glass_card(g, 164, y, 146, 42, 13, 0);
@@ -8886,14 +8893,14 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         } else {
             double nw = s->warmer_target_w + (param > 0 ? 0.5 : -0.5);
             if (nw < 3.0) nw = 3.0;
-            if (nw > 8.0) nw = 8.0;
+            if (nw > 10.0) nw = 10.0;
             snprintf(vb, sizeof(vb), "%.1f", nw);
             state_act_warmer_set_kv(s, "TARGET_W", vb, now_ms);
         }
         break;
     }
     case ACT_WARMER_POWER_PRESET: {
-        static const double pw_vals[4] = { 3.5, 4.5, 5.5, 7.0 };
+        static const double pw_vals[4] = { 3.5, 5.0, 6.5, 8.0 };
         static const int tp_vals[4] = { 34, 37, 39, 41 };
         char vb[24];
         if (param >= 0 && param < 4) {
@@ -8921,15 +8928,17 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         break;
     }
     case ACT_WARMER_WORKLOAD: {
-        static const char *const wl_strs[3] = { "eco", "balanced", "neon" };
-        if (param >= 0 && param < 3)
+        static const char *const wl_strs[4] = { "eco", "balanced", "neon", "turbo" };
+        if (param >= 0 && param < 4)
             state_act_warmer_set_kv(s, "WORKLOAD", wl_strs[param], now_ms);
         break;
     }
     case ACT_WARMER_WORKLOAD_CYCLE: {
-        static const char *const wl_strs[3] = { "eco", "balanced", "neon" };
-        static const char *const wl_toasts[3] = { "已切换：柔和模式", "已切换：均衡模式", "已切换：强力 NEON" };
-        int next = (s->warmer_workload + 1) % 3;
+        static const char *const wl_strs[4] = { "eco", "balanced", "neon", "turbo" };
+        static const char *const wl_toasts[4] = {
+            "已切换：柔和模式", "已切换：均衡模式", "已切换：强力多核", "已切换：极热烤机（含内存）"
+        };
+        int next = (s->warmer_workload + 1) % 4;
         state_act_warmer_set_kv(s, "WORKLOAD", wl_strs[next], now_ms);
         show_toast(nv, wl_toasts[next], now_ms);
         break;
@@ -8949,7 +8958,7 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         break;
     }
     case ACT_WARMER_MAX_CPU: {
-        static const char *const mc_strs[4] = { "65", "72", "78", "82" };
+        static const char *const mc_strs[4] = { "70", "78", "85", "90" };
         if (param >= 0 && param < 4)
             state_act_warmer_set_kv(s, "MAX_CPU_C", mc_strs[param], now_ms);
         break;

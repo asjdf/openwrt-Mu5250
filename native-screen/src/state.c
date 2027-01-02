@@ -330,13 +330,13 @@ void state_init(u60_state_t *s)
 {
     memset(s, 0, sizeof(*s));
     s->warmer_mode = 0;
-    s->warmer_target_w = 4.5;
+    s->warmer_target_w = 5.5;
     s->warmer_target_temp_c = 38;
     s->warmer_dur_min = 30;
     s->warmer_cores = 4;
-    s->warmer_workload = 1;
+    s->warmer_workload = 2;
     s->warmer_max_bat_c = 42;
-    s->warmer_max_cpu_c = 78;
+    s->warmer_max_cpu_c = 85;
     s->warmer_min_bat_pct = 20;
     s->warmer_usb_only = 0;
     s->warmer_keep_awake = 1;
@@ -898,8 +898,9 @@ static void parse_warmer_cache(u60_state_t *s, uint32_t now_ms)
     if (s->warmer_cores > 4) s->warmer_cores = 4;
     if (json_get(buf, "workload", v, sizeof(v)) && v[0]) {
         if (!strcmp(v, "eco")) s->warmer_workload = 0;
-        else if (!strcmp(v, "neon")) s->warmer_workload = 2;
-        else s->warmer_workload = 1;
+        else if (!strcmp(v, "balanced")) s->warmer_workload = 1;
+        else if (!strcmp(v, "turbo")) s->warmer_workload = 3;
+        else s->warmer_workload = 2;
     }
     s->warmer_max_bat_c   = (int)json_get_int(buf, "max_bat_c", s->warmer_max_bat_c);
     s->warmer_max_cpu_c   = (int)json_get_int(buf, "max_cpu_c", s->warmer_max_cpu_c);
@@ -3267,7 +3268,7 @@ void state_act_warmer_set(u60_state_t *s, double target_w, int dur_min, uint32_t
 {
     if (!s) return;
     if (target_w < 3.0) target_w = 3.0;
-    if (target_w > 8.0) target_w = 8.0;
+    if (target_w > 10.0) target_w = 10.0;
     if (dur_min != 0 && dur_min != 15 && dur_min != 30 && dur_min != 60) dur_min = 30;
     int prev_dur = s->warmer_dur_min;
     s->warmer_target_w = target_w;
@@ -3289,7 +3290,7 @@ void state_act_warmer_set_kv(u60_state_t *s, const char *key, const char *val, u
     } else if (!strcmp(key, "TARGET_W")) {
         double w = atof(val);
         if (w < 3.0) w = 3.0;
-        if (w > 8.0) w = 8.0;
+        if (w > 10.0) w = 10.0;
         s->warmer_target_w = w;
     } else if (!strcmp(key, "TARGET_TEMP_C")) {
         int t = atoi(val);
@@ -3313,8 +3314,9 @@ void state_act_warmer_set_kv(u60_state_t *s, const char *key, const char *val, u
         s->warmer_cores = cr;
     } else if (!strcmp(key, "WORKLOAD")) {
         if (!strcmp(val, "eco")) s->warmer_workload = 0;
-        else if (!strcmp(val, "neon")) s->warmer_workload = 2;
-        else s->warmer_workload = 1;
+        else if (!strcmp(val, "balanced")) s->warmer_workload = 1;
+        else if (!strcmp(val, "turbo")) s->warmer_workload = 3;
+        else s->warmer_workload = 2;
     } else if (!strcmp(key, "MAX_BAT_C")) {
         int mb = atoi(val);
         if (mb < 38) mb = 38;
@@ -3325,8 +3327,8 @@ void state_act_warmer_set_kv(u60_state_t *s, const char *key, const char *val, u
         if (s->warmer_target_temp_c > cap) s->warmer_target_temp_c = cap;
     } else if (!strcmp(key, "MAX_CPU_C")) {
         int mc = atoi(val);
-        if (mc < 60) mc = 60;
-        if (mc > 82) mc = 82;
+        if (mc < 65) mc = 65;
+        if (mc > 90) mc = 90;
         s->warmer_max_cpu_c = mc;
     } else if (!strcmp(key, "MIN_BAT_PCT")) {
         int mp = atoi(val);
@@ -3351,13 +3353,13 @@ void state_act_warmer_reset(u60_state_t *s, uint32_t now_ms)
     if (!s) return;
     int prev_dur = s->warmer_dur_min;
     s->warmer_mode = 0;
-    s->warmer_target_w = 4.5;
+    s->warmer_target_w = 5.5;
     s->warmer_target_temp_c = 38;
     s->warmer_dur_min = 30;
     s->warmer_cores = 4;
-    s->warmer_workload = 1;
+    s->warmer_workload = 2;
     s->warmer_max_bat_c = 42;
-    s->warmer_max_cpu_c = 78;
+    s->warmer_max_cpu_c = 85;
     s->warmer_min_bat_pct = 20;
     s->warmer_usb_only = 0;
     s->warmer_keep_awake = 1;
@@ -3846,18 +3848,18 @@ void state_load_demo(u60_state_t *s)
     s->corp_dns[1].enabled = 0;
     s->warmer_running = 1;
     s->warmer_mode = 0;
-    s->warmer_target_w = 4.5;
+    s->warmer_target_w = 5.0;
     s->warmer_target_temp_c = 38;
-    s->warmer_actual_w = 4.46;
-    s->warmer_duty_pct = 58;
-    s->warmer_cpu_c = 46;
-    s->warmer_bat_c = 31;
+    s->warmer_actual_w = 5.13;
+    s->warmer_duty_pct = 96;
+    s->warmer_cpu_c = 71;
+    s->warmer_bat_c = 37;
     s->warmer_rem_sec = 1620;
     s->warmer_dur_min = 30;
     s->warmer_cores = 4;
-    s->warmer_workload = 2;
+    s->warmer_workload = 3;
     s->warmer_max_bat_c = 42;
-    s->warmer_max_cpu_c = 78;
+    s->warmer_max_cpu_c = 85;
     s->warmer_min_bat_pct = 20;
     s->warmer_usb_only = 0;
     s->warmer_keep_awake = 1;

@@ -396,9 +396,9 @@ typedef struct {
     int      warmer_rem_sec;
     int      warmer_dur_min;
     int      warmer_cores;         /* 1..4 */
-    int      warmer_workload;      /* 0=eco, 1=balanced, 2=neon */
+    int      warmer_workload;      /* 0=eco, 1=balanced, 2=neon, 3=turbo */
     int      warmer_max_bat_c;     /* 38/40/42/44 */
-    int      warmer_max_cpu_c;     /* 65/72/78/82 */
+    int      warmer_max_cpu_c;     /* 70/78/85/90 */
     int      warmer_min_bat_pct;   /* 15/20/30/50 */
     int      warmer_usb_only;      /* 0/1 */
     int      warmer_keep_awake;    /* 0/1 */
