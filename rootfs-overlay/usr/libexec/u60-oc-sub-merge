@@ -1,0 +1,412 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# u60-oc-sub-merge: Local multi-subscription fetcher, deduplicator, merger & profile switcher
+set -u
+
+ACTION="${1:-update}"
+ARG2="${2:-}"
+CFG_DIR="/etc/openclash/config"
+MERGED_NAME="merged.yaml"
+STATUS_FILE="/tmp/u60-oc-merge-status.json"
+LOCK_FILE="/tmp/u60-oc-sub-merge.lock"
+OC_CACHE="/tmp/u60-scr-oc.json"
+
+mkdir -p "$CFG_DIR" 2>/dev/null || :
+
+refresh_oc_cache() {
+	if [ -x /usr/bin/u60-ctl ]; then
+		_tmp="${OC_CACHE}.tmp.$$"
+		if /usr/bin/u60-ctl oc-lcd-summary > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
+			mv -f "$_tmp" "$OC_CACHE"
+		else
+			rm -f "$_tmp" 2>/dev/null || :
+		fi
+	fi
+}
+
+oc_is_running() {
+	pidof mihomo >/dev/null 2>&1 || pidof clash >/dev/null 2>&1
+}
+
+validate_yaml_file() {
+	_f="$1"
+	[ -s "$_f" ] || return 1
+	ruby -ryaml -e '
+path = ARGV[0]
+doc = YAML.respond_to?(:unsafe_load_file) ? YAML.unsafe_load_file(path) : YAML.load_file(path)
+exit(doc.is_a?(Hash) && doc["proxies"].is_a?(Array) && !doc["proxies"].empty? ? 0 : 1)
+' "$_f" >/dev/null 2>&1
+}
+
+do_switch() {
+	_fname="$1"
+	case "$_fname" in
+		""|*..*|*/*) echo '{"ok":false,"error":"invalid filename"}' >&2; exit 1 ;;
+	esac
+	if ! printf '%s\n' "$_fname" | grep -qE '^[A-Za-z0-9._-]+\.yaml$'; then
+		echo '{"ok":false,"error":"invalid filename"}' >&2
+		exit 1
+	fi
+	_full="${CFG_DIR}/${_fname}"
+	if [ ! -f "$_full" ]; then
+		echo '{"ok":false,"error":"config not found"}' >&2
+		exit 1
+	fi
+	uci -q set "openclash.config.config_path=${_full}"
+	uci -q commit openclash
+	if oc_is_running && [ -x /etc/init.d/openclash ]; then
+		/etc/init.d/openclash restart >/dev/null 2>&1 || :
+	fi
+	refresh_oc_cache
+	printf '{"ok":true,"config_name":"%s"}\n' "$_fname"
+}
+
+do_update() {
+	_no_fetch=0
+	[ "$ARG2" = "--no-fetch" ] && _no_fetch=1
+
+	_uci_dump="/tmp/.u60-oc-uci.$$"
+	uci -q show openclash > "$_uci_dump" 2>/dev/null || :
+
+	_proxy_port="$(uci -q get openclash.config.mixed_port 2>/dev/null || uci -q get openclash.config.http_port 2>/dev/null || echo 7890)"
+	case "$_proxy_port" in ''|*[!0-9]*) _proxy_port="7890" ;; esac
+	_has_local_proxy=0
+	oc_is_running && _has_local_proxy=1
+
+	_active_path="$(uci -q get openclash.config.config_path 2>/dev/null || :)"
+
+	ruby -ryaml -rjson -rfileutils - "$_uci_dump" "$CFG_DIR" "$MERGED_NAME" "$STATUS_FILE" "$_no_fetch" "$_has_local_proxy" "$_proxy_port" <<'RB'
+require 'yaml'
+require 'json'
+
+uci_path, cfg_dir, merged_name, status_file, no_fetch_s, has_proxy_s, proxy_port = ARGV
+no_fetch = (no_fetch_s == '1')
+has_proxy = (has_proxy_s == '1')
+
+def load_yaml(path)
+  if YAML.respond_to?(:unsafe_load_file)
+    YAML.unsafe_load_file(path)
+  else
+    YAML.load_file(path)
+  end
+end
+
+def valid_cfg?(doc)
+  doc.is_a?(Hash) && doc['proxies'].is_a?(Array) && !doc['proxies'].empty?
+end
+
+def sanitize_name(raw)
+  s = raw.to_s.strip.gsub(/[^A-Za-z0-9._-]/, '_')
+  s = 'sub' if s.empty?
+  s
+end
+
+# 1. Parse UCI config_subscribe entries in declared order
+subs_map = {}
+order = []
+if File.readable?(uci_path)
+  File.foreach(uci_path) do |line|
+    m = line.strip.match(/^openclash\.@config_subscribe\[(\d+)\]\.(name|address|enabled|sub_ua)='(.*)'$/)
+    next unless m
+    idx = m[1].to_i
+    key = m[2]
+    val = m[3].gsub("'\\''", "'")
+    unless subs_map.key?(idx)
+      subs_map[idx] = { 'name' => '', 'address' => '', 'enabled' => '1', 'sub_ua' => 'clash.meta' }
+      order << idx
+    end
+    subs_map[idx][key] = val
+  end
+end
+
+sources_status = []
+ordered_files = []
+updated_any = false
+
+# 2. Fetch enabled subscriptions unless --no-fetch
+order.sort.each do |idx|
+  sub = subs_map[idx]
+  next if sub['enabled'] == '0'
+  name = sanitize_name(sub['name'])
+  url = sub['address'].to_s.strip
+  ua = sub['sub_ua'].to_s.strip
+  ua = 'clash.meta' if ua.empty?
+  dst = File.join(cfg_dir, "#{name}.yaml")
+  ordered_files << dst unless ordered_files.include?(dst)
+
+  st = { 'name' => name, 'status' => 'cached', 'nodes' => 0 }
+  if !no_fetch && !url.empty? && url.match?(/^https?:\/\//i)
+    tmp = File.join('/tmp', ".u60-sub-#{Process.pid}-#{idx}.yaml")
+    ok = system('curl', '-fsSL', '--max-time', '25', '--retry', '1', '-A', ua, url, '-o', tmp)
+    if !ok && has_proxy
+      ok = system('curl', '-fsSL', '--max-time', '25', '--retry', '1', '-x', "http://127.0.0.1:#{proxy_port}", '-A', ua, url, '-o', tmp)
+    end
+    if ok && File.size?(tmp)
+      begin
+        doc = load_yaml(tmp)
+        if valid_cfg?(doc)
+          File.chmod(0600, tmp)
+          File.rename(tmp, dst)
+          st['status'] = 'updated'
+          updated_any = true
+        else
+          File.delete(tmp) if File.exist?(tmp)
+          st['status'] = File.exist?(dst) ? 'cached' : 'failed'
+        end
+      rescue StandardError
+        File.delete(tmp) if File.exist?(tmp)
+        st['status'] = File.exist?(dst) ? 'cached' : 'failed'
+      end
+    else
+      File.delete(tmp) if File.exist?(tmp)
+      st['status'] = File.exist?(dst) ? 'cached' : 'failed'
+    end
+  else
+    st['status'] = File.exist?(dst) ? 'cached' : 'missing'
+  end
+  sources_status << st
+end
+
+# 3. Append any other local *.yaml configs (excluding merged.yaml)
+Dir.glob(File.join(cfg_dir, '*.yaml')).sort.each do |path|
+  base = File.basename(path)
+  next if base == merged_name
+  ordered_files << path unless ordered_files.include?(path)
+end
+
+# 4. Merge Engine
+info_re = /(剩余|流量|到期|过期|官网|重置|公告|套餐|失联|防失联|群|频道|客服|使用说明|Traffic|Expire|Reset)/i
+region_defs = [
+  ['香港节点', /香港|HK|Hong\s*Kong|🇭🇰/i],
+  ['日本节点', /日本|JP|Japan|东京|大阪|🇯🇵/i],
+  ['新加坡节点', /新加坡|狮城|SG|Singapore|🇸🇬/i],
+  ['台湾节点', /台湾|台北|TW|Taiwan|🇹🇼/i],
+  ['美国节点', /美国|US|United\s*States|洛杉矶|圣何塞|硅谷|西雅图|纽约|🇺🇸/i],
+]
+
+used_tags = {}
+seen_fp = {}
+used_names = {}
+all_proxies = []
+all_names = []
+src_groups = []
+region_buckets = Hash.new { |h, k| h[k] = [] }
+rule_base = nil
+dns_base = nil
+src_count_ok = 0
+
+loaded_sources = []
+ordered_files.each do |path|
+  next unless File.file?(path)
+  doc = nil
+  begin
+    doc = load_yaml(path)
+  rescue StandardError
+    next
+  end
+  next unless valid_cfg?(doc)
+
+  base = File.basename(path, '.yaml')
+  tok = base.split(/[-_]/).first.to_s
+  tok = base if tok.empty?
+  tag = tok[0, 10]
+  if used_tags.key?(tag)
+    n = 2
+    n += 1 while used_tags.key?("#{tag[0, 8]}#{n}")
+    tag = "#{tag[0, 8]}#{n}"
+  end
+  used_tags[tag] = true
+
+  loaded_sources << [base, tag, doc]
+  rule_base = doc if rule_base.nil? && doc['rule-providers'].is_a?(Hash) && !doc['rule-providers'].empty?
+  dns_base = doc['dns'] if dns_base.nil? && doc['dns'].is_a?(Hash)
+end
+
+loaded_sources.each do |base, tag, doc|
+  src_names = []
+  doc['proxies'].each do |px|
+    next unless px.is_a?(Hash)
+    orig = px['name'].to_s.strip
+    next if orig.empty?
+    next if orig.match?(info_re)
+    srv = px['server'].to_s.strip
+    prt = px['port'].to_s.strip
+    typ = px['type'].to_s.strip.downcase
+    next if srv.empty? || prt.empty? || typ.empty?
+
+    cred = (px['uuid'] || px['password'] || px['username'] || '').to_s.strip
+    fp = [typ, srv.downcase, prt, cred]
+    next if seen_fp.key?(fp)
+    seen_fp[fp] = true
+
+    nm = "[#{tag}] #{orig}"
+    if used_names.key?(nm)
+      k = 2
+      k += 1 while used_names.key?("#{nm} ##{k}")
+      nm = "#{nm} ##{k}"
+    end
+    used_names[nm] = true
+
+    npx = Marshal.load(Marshal.dump(px))
+    npx['name'] = nm
+    all_proxies << npx
+    all_names << nm
+    src_names << nm
+
+    region_defs.each do |rname, rre|
+      region_buckets[rname] << nm if orig.match?(rre)
+    end
+  end
+
+  if !src_names.empty?
+    src_count_ok += 1
+    src_groups << { 'name' => "订阅 · #{base}", 'type' => 'select', 'proxies' => src_names }
+  end
+
+  st = sources_status.find { |x| x['name'] == base }
+  if st
+    st['nodes'] = src_names.length
+  else
+    sources_status << { 'name' => base, 'status' => 'local', 'nodes' => src_names.length }
+  end
+end
+
+if all_proxies.empty?
+  File.open("#{status_file}.tmp", 'w') do |f|
+    f.write(JSON.generate({ 'ok' => false, 'ts' => Time.now.to_i, 'total_nodes' => 0, 'sources' => sources_status }))
+  end
+  File.rename("#{status_file}.tmp", status_file)
+  STDERR.puts('no valid proxies found to merge')
+  exit 1
+end
+
+region_groups = []
+region_group_names = []
+region_defs.each do |rname, _|
+  list = region_buckets[rname]
+  next if list.length < 2
+  region_group_names << rname
+  region_groups << {
+    'name' => rname,
+    'type' => 'url-test',
+    'url' => 'http://www.gstatic.com/generate_204',
+    'interval' => 300,
+    'tolerance' => 50,
+    'proxies' => list
+  }
+end
+
+use_src_groups = (src_count_ok >= 2) ? src_groups : []
+src_group_names = use_src_groups.map { |g| g['name'] }
+
+default_members = ['自动选择', '故障转移'] + region_group_names + src_group_names + ['DIRECT'] + all_names
+proxy_groups = [
+  { 'name' => '默认代理', 'type' => 'select', 'proxies' => default_members },
+  {
+    'name' => '自动选择',
+    'type' => 'url-test',
+    'url' => 'http://www.gstatic.com/generate_204',
+    'interval' => 300,
+    'tolerance' => 50,
+    'proxies' => all_names
+  },
+  {
+    'name' => '故障转移',
+    'type' => 'fallback',
+    'url' => 'http://www.gstatic.com/generate_204',
+    'interval' => 300,
+    'proxies' => all_names
+  }
+] + region_groups + use_src_groups
+
+keep_targets = { 'DIRECT' => true, 'REJECT' => true, 'REJECT-DROP' => true, 'PASS' => true, 'COMPATIBLE' => true }
+rules = []
+rule_providers = nil
+if rule_base && rule_base['rule-providers'].is_a?(Hash) && rule_base['rules'].is_a?(Array)
+  rule_providers = rule_base['rule-providers']
+  rule_base['rules'].each do |r|
+    rs = r.to_s.strip
+    next if rs.empty?
+    parts = rs.split(',')
+    if parts.length >= 2
+      tidx = (parts.length >= 3 && parts[-1].strip.casecmp('no-resolve').zero?) ? -2 : -1
+      tgt = parts[tidx].strip
+      parts[tidx] = '默认代理' unless keep_targets.key?(tgt.upcase)
+      rules << parts.join(',')
+    end
+  end
+else
+  rules = [
+    'GEOIP,LAN,DIRECT,no-resolve',
+    'GEOIP,CN,DIRECT,no-resolve',
+    'MATCH,默认代理'
+  ]
+end
+
+merged = {
+  'mixed-port' => 7890,
+  'allow-lan' => true,
+  'mode' => 'rule',
+  'log-level' => 'warning',
+  'unified-delay' => true,
+  'tcp-concurrent' => true,
+  'dns' => dns_base || {
+    'enable' => true,
+    'enhanced-mode' => 'fake-ip',
+    'nameserver' => ['223.5.5.5', '119.29.29.29']
+  },
+  'proxies' => all_proxies,
+  'proxy-groups' => proxy_groups,
+}
+merged['rule-providers'] = rule_providers if rule_providers
+merged['rules'] = rules
+
+merged_path = File.join(cfg_dir, merged_name)
+tmp_merged = "#{merged_path}.tmp.#{Process.pid}"
+File.open(tmp_merged, 'w') { |f| f.write(YAML.dump(merged)) }
+File.chmod(0600, tmp_merged)
+File.rename(tmp_merged, merged_path)
+
+st_out = {
+  'ok' => true,
+  'ts' => Time.now.to_i,
+  'total_nodes' => all_proxies.length,
+  'groups' => proxy_groups.length,
+  'rule_providers' => rule_providers ? rule_providers.keys.length : 0,
+  'updated_any' => updated_any,
+  'sources' => sources_status
+}
+File.open("#{status_file}.tmp.#{Process.pid}", 'w') { |f| f.write(JSON.generate(st_out)) }
+File.chmod(0644, "#{status_file}.tmp.#{Process.pid}")
+File.rename("#{status_file}.tmp.#{Process.pid}", status_file)
+puts JSON.generate(st_out)
+RB
+	_rc=$?
+	rm -f "$_uci_dump" 2>/dev/null || :
+	[ "$_rc" -eq 0 ] || exit "$_rc"
+
+	if oc_is_running && [ -x /etc/init.d/openclash ]; then
+		case "$_active_path" in
+			*"/${MERGED_NAME}")
+				/etc/init.d/openclash restart >/dev/null 2>&1 || :
+				;;
+		esac
+	fi
+	refresh_oc_cache
+}
+
+exec 9>"$LOCK_FILE"
+case "$ACTION" in
+	update)
+		flock -w 45 9 || { echo '{"ok":false,"error":"locked"}' >&2; exit 1; }
+		do_update
+		;;
+	switch)
+		flock -w 45 9 || { echo '{"ok":false,"error":"locked"}' >&2; exit 1; }
+		do_switch "$ARG2"
+		;;
+	*)
+		echo "usage: $0 {update [--no-fetch]|switch <filename.yaml>}" >&2
+		exit 1
+		;;
+esac

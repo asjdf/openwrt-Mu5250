@@ -15,6 +15,7 @@
 #define MAX_CARRIERS  6
 #define MAX_SMS_ITEMS 16
 #define MAX_OC_NODES  32
+#define MAX_OC_CONFIGS 8
 #define MAX_OC_GROUPS 8
 #define MAX_VM_ITEMS_UI  16
 #define MAX_CALL_HIST_UI 20
@@ -315,6 +316,12 @@ typedef struct {
     int      oc_configured;
     int      oc_running;
     char     oc_config_name[40];
+    char     oc_configs[MAX_OC_CONFIGS][40];
+    int      oc_config_n;
+    uint32_t oc_cfg_pend_until;
+    uint32_t oc_sub_pend_until;
+    long     oc_merge_ts;
+    int      oc_merge_nodes;
     char     oc_en_mode[16];
     int      oc_cn_port;
     char     oc_core[28];
@@ -561,6 +568,8 @@ void state_act_oc_mode(u60_state_t *s, const char *mode, uint32_t now_ms);
 void state_act_oc_group(u60_state_t *s, const char *group, uint32_t now_ms);
 void state_act_oc_select(u60_state_t *s, const char *node);
 void state_act_oc_test_delays(u60_state_t *s, uint32_t now_ms);
+void state_act_oc_config(u60_state_t *s, const char *cfg_name, uint32_t now_ms);
+void state_act_oc_sub_update(u60_state_t *s, uint32_t now_ms);
 void state_corp_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
 void state_request_corp_refresh(u60_state_t *s, uint32_t now_ms);
 void state_act_corp_toggle(u60_state_t *s, int enable, uint32_t now_ms);

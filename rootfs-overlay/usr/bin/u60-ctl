@@ -262,11 +262,33 @@ function build_oc_lcd_summary(req_group) {
 		}
 	}
 
+	let configs = [];
+	let cfg_entries = fs.lsdir('/etc/openclash/config') || [];
+	let has_merged = false;
+	let others = [];
+	for (let fn in cfg_entries) {
+		if (!match(fn, /^[A-Za-z0-9._-]+\.yaml$/)) continue;
+		if (fn == 'merged.yaml') has_merged = true;
+		else push(others, fn);
+	}
+	sort(others);
+	if (has_merged) push(configs, 'merged.yaml');
+	for (let fn in others) {
+		if (length(configs) >= 8) break;
+		push(configs, fn);
+	}
+	let merge_st = safe_json(fs.readfile('/tmp/u60-oc-merge-status.json') || '', {});
+	let merge_ts = int(merge_st.ts || 0, 10);
+	let merge_nodes = int(merge_st.total_nodes || 0, 10);
+
 	return {
 		ok: true,
 		configured,
 		running,
 		config_name,
+		configs,
+		merge_ts,
+		merge_nodes,
 		en_mode,
 		cn_port: inf.port,
 		core,
@@ -2580,6 +2602,16 @@ if (cmd == 'signaling') {
 	}));
 } else if (cmd == 'oc-lcd-summary' || cmd == 'oc-group') {
 	print(sprintf('%J\n', build_oc_lcd_summary(ARGV[1] || '')));
+} else if (cmd == 'oc-config') {
+	let fn = ARGV[1] || '';
+	if (match(fn, /^[A-Za-z0-9._-]+\.yaml$/) && fs.access('/usr/libexec/u60-oc-sub-merge'))
+		system(`/usr/libexec/u60-oc-sub-merge switch ${sq(fn)} >/dev/null 2>&1`);
+	print(sprintf('%J\n', build_oc_lcd_summary()));
+} else if (cmd == 'oc-sub-update') {
+	let opt = (ARGV[1] == '--no-fetch') ? ' --no-fetch' : '';
+	if (fs.access('/usr/libexec/u60-oc-sub-merge'))
+		system(`/usr/libexec/u60-oc-sub-merge update${opt} >/dev/null 2>&1`);
+	print(sprintf('%J\n', build_oc_lcd_summary()));
 } else if (cmd == 'oc-sync-global') {
 	let inf = oc_auth_info();
 	oc_sync_global_selector(inf, inf.mode == 'global');

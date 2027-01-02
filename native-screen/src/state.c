@@ -71,6 +71,9 @@ static int      g_saved_wf_mask = 2; /* bit0=2.4G, bit1=5G, bit2=6G; default 5G 
 static uint32_t g_last_nbr_poll_ms = 0;
 static uint32_t g_last_oc_poll_ms = 0;
 static uint32_t g_oc_test_cmd_ms  = 0;
+static uint32_t g_oc_cfg_cmd_ms   = 0;
+static uint32_t g_oc_sub_cmd_ms   = 0;
+static char     g_oc_cfg_want[40] = "";
 static int      g_prev_oc_active  = 0;
 static ino_t    g_oc_ino  = 0;
 static time_t   g_oc_sec  = 0;
@@ -411,6 +414,8 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->oc_mode_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_test_pend_until)) return 1;
     if (ms_before(now_ms, s->oc_refresh_pend_until)) return 1;
+    if (ms_before(now_ms, s->oc_cfg_pend_until)) return 1;
+    if (ms_before(now_ms, s->oc_sub_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_probe_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_refresh_pend_until)) return 1;
@@ -635,7 +640,37 @@ static void parse_oc_cache(u60_state_t *s, uint32_t now_ms)
         json_get(buf, "mode", s->oc_mode, sizeof(s->oc_mode));
         s->oc_mode_pend_until = 0;
     }
-    json_get(buf, "config_name", s->oc_config_name, sizeof(s->oc_config_name));
+    char live_cfg[40] = "";
+    json_get(buf, "config_name", live_cfg, sizeof(live_cfg));
+    if (ms_before(now_ms, s->oc_cfg_pend_until) && g_oc_cfg_want[0] && strcmp(live_cfg, g_oc_cfg_want) != 0) {
+        /* Keep optimistic config selection while restarting */
+    } else {
+        if (live_cfg[0]) snprintf(s->oc_config_name, sizeof(s->oc_config_name), "%s", live_cfg);
+        s->oc_cfg_pend_until = 0;
+        g_oc_cfg_want[0] = '\0';
+        g_oc_cfg_cmd_ms = 0;
+    }
+    s->oc_merge_ts    = (long)json_get_int(buf, "merge_ts", s->oc_merge_ts);
+    s->oc_merge_nodes = (int)json_get_int(buf, "merge_nodes", s->oc_merge_nodes);
+    char cfg_arr[1024];
+    if (json_get(buf, "configs", cfg_arr, sizeof(cfg_arr))) {
+        s->oc_config_n = 0;
+        const char *cp = cfg_arr;
+        while (*cp && s->oc_config_n < MAX_OC_CONFIGS) {
+            const char *q1 = strchr(cp, '"');
+            if (!q1) break;
+            const char *q2 = strchr(q1 + 1, '"');
+            if (!q2) break;
+            size_t cl = (size_t)(q2 - (q1 + 1));
+            if (cl > 0) {
+                if (cl >= sizeof(s->oc_configs[0])) cl = sizeof(s->oc_configs[0]) - 1;
+                memcpy(s->oc_configs[s->oc_config_n], q1 + 1, cl);
+                s->oc_configs[s->oc_config_n][cl] = '\0';
+                s->oc_config_n++;
+            }
+            cp = q2 + 1;
+        }
+    }
     json_get(buf, "en_mode", s->oc_en_mode, sizeof(s->oc_en_mode));
     s->oc_cn_port = (int)json_get_int(buf, "cn_port", s->oc_cn_port > 0 ? s->oc_cn_port : 9999);
     json_get(buf, "core", s->oc_core, sizeof(s->oc_core));
@@ -672,6 +707,10 @@ static void parse_oc_cache(u60_state_t *s, uint32_t now_ms)
     if (!s->oc_running || !g_oc_test_cmd_ms || (uint32_t)(now_ms - g_oc_test_cmd_ms) >= 1200u) {
         s->oc_test_pend_until = 0;
         g_oc_test_cmd_ms = 0;
+    }
+    if (!g_oc_sub_cmd_ms || (uint32_t)(now_ms - g_oc_sub_cmd_ms) >= 2000u) {
+        s->oc_sub_pend_until = 0;
+        g_oc_sub_cmd_ms = 0;
     }
 
     /* Fast compact format from `u60-ctl oc-lcd-summary` (never truncates large subscriptions) */
@@ -2921,6 +2960,30 @@ void state_act_oc_test_delays(u60_state_t *s, uint32_t now_ms)
     run_bg("/usr/bin/u60-ctl oc-delay-all > " OC_CACHE ".tmp.$$ && mv -f " OC_CACHE ".tmp.$$ " OC_CACHE);
 }
 
+void state_act_oc_config(u60_state_t *s, const char *cfg_name, uint32_t now_ms)
+{
+    if (!s || !cfg_name || !cfg_name[0]) return;
+    snprintf(s->oc_config_name, sizeof(s->oc_config_name), "%s", cfg_name);
+    snprintf(g_oc_cfg_want, sizeof(g_oc_cfg_want), "%s", cfg_name);
+    s->oc_cfg_pend_until = ms_deadline(now_ms, 15000);
+    g_oc_cfg_cmd_ms   = now_ms ? now_ms : 1u;
+    g_last_oc_poll_ms = g_oc_cfg_cmd_ms;
+    char sq_cfg[96], cmd[256];
+    shell_sq_escape(sq_cfg, sizeof(sq_cfg), cfg_name);
+    snprintf(cmd, sizeof(cmd),
+             "/usr/bin/u60-ctl oc-config %s > %s.tmp.$$ && mv -f %s.tmp.$$ %s",
+             sq_cfg, OC_CACHE, OC_CACHE, OC_CACHE);
+    run_bg(cmd);
+}
+
+void state_act_oc_sub_update(u60_state_t *s, uint32_t now_ms)
+{
+    if (s) s->oc_sub_pend_until = ms_deadline(now_ms, 35000);
+    g_oc_sub_cmd_ms   = now_ms ? now_ms : 1u;
+    g_last_oc_poll_ms = g_oc_sub_cmd_ms;
+    run_bg("/usr/bin/u60-ctl oc-sub-update > " OC_CACHE ".tmp.$$ && mv -f " OC_CACHE ".tmp.$$ " OC_CACHE);
+}
+
 void state_corp_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms)
 {
     if (!screen_on) {
@@ -3418,7 +3481,13 @@ void state_load_demo(u60_state_t *s)
 
     s->oc_configured = 1;
     s->oc_running = 1;
-    snprintf(s->oc_config_name, sizeof(s->oc_config_name), "demo.yaml");
+    snprintf(s->oc_config_name, sizeof(s->oc_config_name), "merged.yaml");
+    s->oc_config_n = 3;
+    snprintf(s->oc_configs[0], sizeof(s->oc_configs[0]), "merged.yaml");
+    snprintf(s->oc_configs[1], sizeof(s->oc_configs[1]), "provider-a.yaml");
+    snprintf(s->oc_configs[2], sizeof(s->oc_configs[2]), "provider-b.yaml");
+    s->oc_merge_nodes = 68;
+    s->oc_merge_ts = (long)time(NULL) - 1800;
     snprintf(s->oc_en_mode, sizeof(s->oc_en_mode), "fake-ip");
     s->oc_cn_port = 9999;
     snprintf(s->oc_core, sizeof(s->oc_core), "Mihomo");

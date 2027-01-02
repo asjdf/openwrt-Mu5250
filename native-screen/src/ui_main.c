@@ -74,6 +74,7 @@ enum {
     SUB_CORP        = 23,
     SUB_CORP_ROUTES = 24,
     SUB_CORP_DNS    = 25,
+    SUB_OC_CONFIGS  = 26,
 };
 
 enum {
@@ -121,6 +122,8 @@ enum {
     ACT_OC_TEST,
     ACT_OC_REFRESH,
     ACT_OC_GROUP,
+    ACT_OC_CONFIG,
+    ACT_OC_SUB_UPDATE,
     ACT_SPEEDTEST_TOGGLE,
     ACT_SPEEDTEST_SELECT,
     ACT_SPEEDTEST_MODE,
@@ -4566,8 +4569,10 @@ static void draw_oc_header_card(gfx_ctx_t *g, const u60_state_t *s, uint32_t now
             snprintf(buf, sizeof(buf), "%s · %s", s->oc_config_name, enm);
         else
             snprintf(buf, sizeof(buf), "未上传配置 · %s", enm);
-        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 11, 184);
-        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 49, fit, th->txt_sub, 240, ALIGN_LEFT);
+        utf8_fit_px(fit, sizeof(fit), buf, FONT_UI, 11, 174);
+        int cw = gfx_text_vcenter(g, FONT_UI, 11, 22, y + 49, fit, th->txt_sub, 240, ALIGN_LEFT);
+        gfx_chevron_right(g, (float)(22 + cw + 7), (float)(y + 49), 2.8f, th->txt_muted, 200);
+        gfx_hit_add(g, 10, y + 36, 200, 26, ACT_OPEN_SUB, SUB_OC_CONFIGS);
 
         if (s->oc_core[0])
             snprintf(buf, sizeof(buf), "%s :%d", s->oc_core, port);
@@ -4720,22 +4725,24 @@ static void draw_page_openclash(gfx_ctx_t *g, const u60_state_t *s, uint32_t now
     }
     y += 136;
 
-    /* Row 4: Single 2-Button Action Row (h=48) */
+    /* Row 4: 3 Compact Action Buttons (h=48) */
     int has_nodes = (s->oc_running && s->oc_node_n > 0);
-    const char *blbl[2] = { "测延迟", has_nodes ? "全部节点" : "刷新状态" };
-    int bact[2] = { ACT_OC_TEST, has_nodes ? ACT_OPEN_SUB : ACT_OC_REFRESH };
-    int bprm[2] = { 0, has_nodes ? SUB_OPENCLASH : 0 };
-    int bbusy[2] = { test_busy, has_nodes ? 0 : ref_busy };
-    for (int i = 0; i < 2; i++) {
-        int bx = i ? 164 : 10;
-        gfx_glass_card(g, bx, y, 146, 48, 14, bbusy[i]);
+    int cfg_busy  = ms_before(now_ms, s->oc_cfg_pend_until);
+    int sub_busy  = ms_before(now_ms, s->oc_sub_pend_until);
+    const char *blbl[3] = { "测延迟", "订阅配置", has_nodes ? "全部节点" : "刷新状态" };
+    int bact[3]  = { ACT_OC_TEST, ACT_OPEN_SUB, has_nodes ? ACT_OPEN_SUB : ACT_OC_REFRESH };
+    int bprm[3]  = { 0, SUB_OC_CONFIGS, has_nodes ? SUB_OPENCLASH : 0 };
+    int bbusy[3] = { test_busy, cfg_busy || sub_busy, has_nodes ? 0 : ref_busy };
+    for (int i = 0; i < 3; i++) {
+        int bx = 10 + i * 102;
+        gfx_glass_card(g, bx, y, 96, 48, 14, bbusy[i]);
         if (bbusy[i]) {
-            gfx_spinner(g, (float)(bx + 32), (float)(y + 24), 5.0f, 1.6f, now_ms, th->accent2);
-            gfx_text_vcenter(g, FONT_UI, 13, bx + 80, y + 24, blbl[i], th->accent2, 255, ALIGN_CENTER);
+            gfx_spinner(g, (float)(bx + 18), (float)(y + 24), 4.5f, 1.5f, now_ms, th->accent2);
+            gfx_text_vcenter(g, FONT_UI, 12, bx + 55, y + 24, blbl[i], th->accent2, 255, ALIGN_CENTER);
         } else {
-            gfx_text_vcenter(g, FONT_UI, 13, bx + 73, y + 24, blbl[i], th->txt_main, 250, ALIGN_CENTER);
+            gfx_text_vcenter(g, FONT_UI, 12, bx + 48, y + 24, blbl[i], th->txt_main, 250, ALIGN_CENTER);
         }
-        gfx_hit_add(g, bx, y, 146, 48, bact[i], bprm[i]);
+        gfx_hit_add(g, bx, y, 96, 48, bact[i], bprm[i]);
     }
 }
 
@@ -5425,6 +5432,100 @@ static int draw_sub_netctl(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, 
     y += 70;
 
     return y + 8;
+}
+
+static int draw_sub_oc_configs(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    int y = 72;
+    char buf[96], fit[64];
+    int cfg_busy = ms_before(now_ms, s->oc_cfg_pend_until);
+    int sub_busy = ms_before(now_ms, s->oc_sub_pend_until);
+
+    /* Card 1: Local Multi-Subscription Aggregator (h=112) */
+    gfx_glass_card(g, 10, y, 300, 112, 16, sub_busy);
+    gfx_text_vcenter(g, FONT_UI, 14, 22, y + 22, "本机多订阅聚合", th->txt_main, 255, ALIGN_LEFT);
+
+    const char *blbl = "未生成";
+    gfx_col_t bc = th->txt_muted;
+    if (s->oc_merge_nodes > 0) {
+        snprintf(buf, sizeof(buf), "%d 节点", s->oc_merge_nodes);
+        blbl = buf;
+        bc = th->ok;
+    }
+    int bw = gfx_text_width(FONT_NUM, 10, blbl) + 14;
+    if (bw < 48) bw = 48;
+    gfx_round_rect(g, 298 - bw, y + 13, bw, 19, 9,
+                   bc, th->is_light ? 32 : 44, bc, th->is_light ? 120 : 140);
+    gfx_text_vcenter(g, FONT_NUM, 10, 298 - bw / 2, y + 22, blbl, bc, 255, ALIGN_CENTER);
+
+    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 46, "拉取全部启用订阅 · 去重并按区自动分组", th->txt_muted, 235, ALIGN_LEFT);
+
+    gfx_round_rect(g, 22, y + 66, 276, 34, 10,
+                   RGB(59, 130, 246), sub_busy ? 190 : 235, RGB(96, 165, 250), 95);
+    if (sub_busy) {
+        gfx_spinner(g, 92.0f, (float)(y + 83), 5.0f, 1.6f, now_ms, RGB(255, 255, 255));
+        gfx_text_vcenter(g, FONT_UI, 12, 168, y + 83, "正在拉取并聚合...", RGB(255, 255, 255), 255, ALIGN_CENTER);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 12, 160, y + 83, "一键拉取并聚合订阅", RGB(255, 255, 255), 255, ALIGN_CENTER);
+        gfx_hit_add(g, 22, y + 64, 276, 38, ACT_OC_SUB_UPDATE, 0);
+    }
+    y += 124;
+
+    /* Section Header */
+    gfx_text_vcenter(g, FONT_UI, 12, 16, y + 6, "可用配置文件", th->txt_muted, 245, ALIGN_LEFT);
+    snprintf(buf, sizeof(buf), "共 %d 份", s->oc_config_n);
+    gfx_text_vcenter(g, FONT_NUM, 11, 304, y + 6, buf, th->txt_muted, 230, ALIGN_RIGHT);
+    y += 22;
+
+    if (s->oc_config_n == 0) {
+        gfx_glass_card(g, 10, y, 300, 74, 14, 0);
+        gfx_text_vcenter(g, FONT_UI, 13, 160, y + 37, "暂无可用配置，请先在网页导入订阅", th->txt_muted, 235, ALIGN_CENTER);
+        return y + 88;
+    }
+
+    for (int i = 0; i < s->oc_config_n; i++) {
+        const char *fn = s->oc_configs[i];
+        int is_cur = (s->oc_config_name[0] && !strcmp(fn, s->oc_config_name));
+        int is_mrg = !strcmp(fn, "merged.yaml");
+
+        gfx_glass_card(g, 10, y, 300, 58, 14, is_cur);
+        gfx_hit_add(g, 10, y, 300, 58, ACT_OC_CONFIG, i);
+
+        gfx_disc(g, 23.0f, (float)(y + 21), 3.5f, is_cur ? th->ok : th->txt_muted, is_cur ? 255 : 140);
+        utf8_fit_px(fit, sizeof(fit), fn, FONT_UI, 13, is_mrg ? 156 : 194);
+        int fw = gfx_text_vcenter(g, FONT_UI, 13, 34, y + 21, fit,
+                                  is_cur ? th->txt_main : th->txt_sub, 255, ALIGN_LEFT);
+        if (is_mrg) {
+            int px = 34 + fw + 6;
+            gfx_round_rect(g, px, y + 12, 34, 18, 9,
+                           th->accent2, th->is_light ? 30 : 42, th->accent2, th->is_light ? 115 : 130);
+            gfx_text_vcenter(g, FONT_UI, 10, px + 17, y + 21, "聚合", th->accent2, 255, ALIGN_CENTER);
+        }
+
+        if (is_cur) {
+            snprintf(buf, sizeof(buf), s->oc_running ? "当前生效 · 切换将重启代理" : "当前生效配置");
+        } else {
+            snprintf(buf, sizeof(buf), "点击切换为当前配置");
+        }
+        gfx_text_vcenter(g, FONT_UI, 10, 34, y + 40, buf, th->txt_muted, 225, ALIGN_LEFT);
+
+        if (is_cur && cfg_busy) {
+            gfx_spinner(g, 282.0f, (float)(y + 29), 5.0f, 1.6f, now_ms, th->accent2);
+        } else if (is_cur) {
+            gfx_round_rect(g, 248, y + 19, 50, 20, 10,
+                           th->ok, th->is_light ? 34 : 46, th->ok, th->is_light ? 120 : 140);
+            gfx_text_vcenter(g, FONT_UI, 10, 273, y + 29, "使用中", th->ok, 255, ALIGN_CENTER);
+        } else {
+            gfx_text_vcenter(g, FONT_UI, 11, 286, y + 29, "切换", th->accent2, 245, ALIGN_RIGHT);
+            gfx_chevron_right(g, 293.0f, (float)(y + 29), 3.2f, th->accent2, 235);
+        }
+        y += 66;
+    }
+
+    gfx_text_vcenter(g, FONT_UI, 10, 160, y + 6,
+                     "切换配置后若代理运行中将自动热重启",
+                     th->txt_muted, 210, ALIGN_CENTER);
+    return y + 26;
 }
 
 static int draw_sub_openclash(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
@@ -6727,6 +6828,13 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NETMODE:   title = "网络设置"; break;
     case SUB_NETCTL:    title = "网络控制"; break;
     case SUB_OPENCLASH: title = "OpenClash"; rtag = "测延迟"; ract = ACT_OC_TEST; break;
+    case SUB_OC_CONFIGS:
+        title = "订阅与配置";
+        if (!ms_before(now_ms, s->oc_sub_pend_until)) {
+            rtag = "更新聚合";
+            ract = ACT_OC_SUB_UPDATE;
+        }
+        break;
     case SUB_CORP:      title = "公司私网"; rtag = "探测"; ract = ACT_CORP_PROBE; break;
     case SUB_CORP_ROUTES: title = "静态路由"; rtag = "+ 新增"; ract = ACT_ROUTE_ADD; break;
     case SUB_CORP_DNS:    title = "内网 DNS"; rtag = "+ 新增"; ract = ACT_DNS_ADD; break;
@@ -6794,6 +6902,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NETMODE:   end_y = draw_sub_netmode(g, s, nv, now_ms, th); break;
     case SUB_NETCTL:    end_y = draw_sub_netctl(g, s, now_ms, th); break;
     case SUB_OPENCLASH: end_y = draw_sub_openclash(g, s, now_ms, th); break;
+    case SUB_OC_CONFIGS: end_y = draw_sub_oc_configs(g, s, now_ms, th); break;
     case SUB_CORP:      end_y = draw_sub_corp(g, s, now_ms, th); break;
     case SUB_CORP_ROUTES: end_y = draw_sub_corp_routes(g, s, now_ms, th); break;
     case SUB_CORP_DNS:    end_y = draw_sub_corp_dns(g, s, now_ms, th); break;
@@ -7666,6 +7775,8 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
             nv->parent_sub = nv->subpage;
         } else if (nv->subpage == SUB_CORP && (param == SUB_CORP_ROUTES || param == SUB_CORP_DNS)) {
             nv->parent_sub = SUB_CORP;
+        } else if (nv->subpage == SUB_OPENCLASH && param == SUB_OC_CONFIGS) {
+            nv->parent_sub = SUB_OPENCLASH;
         } else if (nv->subpage == SUB_NONE) {
             nv->parent_sub = SUB_NONE;
         }
@@ -8158,6 +8269,24 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         } else {
             state_act_oc_test_delays(s, now_ms);
             show_toast(nv, "正在测试节点延迟...", now_ms);
+        }
+        break;
+    case ACT_OC_CONFIG:
+        if (param >= 0 && param < s->oc_config_n) {
+            if (s->oc_config_name[0] && !strcmp(s->oc_configs[param], s->oc_config_name)) {
+                show_toast(nv, "当前已是该配置", now_ms);
+            } else {
+                state_act_oc_config(s, s->oc_configs[param], now_ms);
+                show_toast(nv, s->oc_running ? "正在切换并重启 OpenClash..." : "已切换配置", now_ms);
+            }
+        }
+        break;
+    case ACT_OC_SUB_UPDATE:
+        if (ms_before(now_ms, s->oc_sub_pend_until)) {
+            show_toast(nv, "正在拉取聚合中...", now_ms);
+        } else {
+            state_act_oc_sub_update(s, now_ms);
+            show_toast(nv, "正在拉取并聚合订阅...", now_ms);
         }
         break;
     case ACT_OC_REFRESH:
@@ -9278,7 +9407,7 @@ int main(int argc, char **argv)
                                        ((nv.page == 3 && nv.subpage == SUB_NONE) || nv.subpage == SUB_CORP || nv.subpage == SUB_CORP_ROUTES || nv.subpage == SUB_CORP_DNS);
                 state_corp_tick(&st, corp_view_active, 1, now);
                 int oc_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
-                                     ((nv.page == 4 && nv.subpage == SUB_NONE) || nv.subpage == SUB_OPENCLASH);
+                                     ((nv.page == 4 && nv.subpage == SUB_NONE) || nv.subpage == SUB_OPENCLASH || nv.subpage == SUB_OC_CONFIGS);
                 state_oc_tick(&st, oc_view_active, 1, now);
             }
             if (nv.toast[0] && !ms_before(now, nv.toast_until)) {
