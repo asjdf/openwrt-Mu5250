@@ -384,6 +384,20 @@ typedef struct {
     u60_corp_dns_t corp_dns[MAX_CORP_DNS];
     int      corp_dns_n;
 
+    /* Hand Warmer (SCHED_IDLE closed-loop power-controlled heater) */
+    int      warmer_running;
+    double   warmer_target_w;
+    double   warmer_actual_w;
+    int      warmer_duty_pct;
+    int      warmer_cpu_c;
+    int      warmer_bat_c;
+    int      warmer_rem_sec;
+    int      warmer_dur_min;
+    int      warmer_throttled;
+    char     warmer_reason[32];
+    uint32_t warmer_pend_until;
+    int      warmer_pend_val;
+
     /* System */
     long uptime_sec;
     int  cpu_pct;
@@ -581,6 +595,9 @@ void state_act_corp_routes_only(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_corp_dns_save(u60_state_t *s, int idx, const char *domain, const char *dns_ip, int enabled, uint32_t now_ms);
 void state_act_corp_dns_toggle(u60_state_t *s, int idx, uint32_t now_ms);
 void state_act_corp_dns_del(u60_state_t *s, int idx, uint32_t now_ms);
+void state_warmer_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
+void state_act_warmer_toggle(u60_state_t *s, int enable, uint32_t now_ms);
+void state_act_warmer_set(u60_state_t *s, double target_w, int dur_min, uint32_t now_ms);
 void state_act_chg_suspend_toggle(u60_state_t *s);
 void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);

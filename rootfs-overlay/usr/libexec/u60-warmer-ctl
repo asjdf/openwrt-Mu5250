@@ -1,0 +1,189 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# u60-warmer-ctl: Lifecycle & telemetry bridge for u60-handwarmer
+set -u
+
+ACTION="${1:-status}"
+BIN="/usr/sbin/u60-handwarmer"
+CONF="/etc/u60-warmer.conf"
+PIDF="/tmp/u60-handwarmer.pid"
+OUT="/tmp/u60-scr-warmer.json"
+LOCK="/tmp/u60-warmer-ctl.lock"
+
+TARGET_W="4.5"
+DUR_MIN="30"
+
+load_conf() {
+	TARGET_W="4.5"
+	DUR_MIN="30"
+	if [ -r "$CONF" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				TARGET_W) TARGET_W="$v" ;;
+				DUR_MIN)  DUR_MIN="$v" ;;
+			esac
+		done < "$CONF"
+	fi
+	clamp_params "$TARGET_W" "$DUR_MIN"
+}
+
+clamp_params() {
+	TARGET_W="$(awk -v x="${1:-4.5}" 'BEGIN {
+		if (x + 0 != x) x = 4.5
+		if (x < 3.0) x = 3.0
+		if (x > 8.0) x = 8.0
+		printf "%.1f", x
+	}')"
+	case "${2:-30}" in
+		0|15|30|60) DUR_MIN="$2" ;;
+		*) DUR_MIN="30" ;;
+	esac
+}
+
+save_conf() {
+	clamp_params "$1" "$2"
+	_tmp="${CONF}.tmp.$$"
+	printf 'TARGET_W=%s\nDUR_MIN=%s\n' "$TARGET_W" "$DUR_MIN" > "$_tmp"
+	chmod 0644 "$_tmp"
+	mv -f "$_tmp" "$CONF"
+}
+
+alive_pid() {
+	_p=""
+	if [ -r "$PIDF" ]; then
+		_p="$(tr -cd '0-9' < "$PIDF")"
+	fi
+	if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+		printf '%s' "$_p"
+		return 0
+	fi
+	_p="$(pidof u60-handwarmer 2>/dev/null | awk '{print $1}')"
+	if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+		printf '%s' "$_p"
+		return 0
+	fi
+	return 1
+}
+
+read_stopped_json() {
+	_reason="${1:-}"
+	_bat_uv="$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null || echo 4000000)"
+	_bat_ua="$(cat /sys/class/power_supply/battery/current_now 2>/dev/null || echo 0)"
+	_usb_on="$(cat /sys/class/power_supply/usb/online 2>/dev/null || echo 0)"
+	_usb_uv="$(cat /sys/class/power_supply/usb/voltage_now 2>/dev/null || echo 0)"
+	_usb_ua="$(cat /sys/class/power_supply/usb/current_now 2>/dev/null || echo 0)"
+	_bat_t="$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 250)"
+	_cpu_t=0
+	for _z in 16 17 18 19; do
+		_v="$(cat "/sys/class/thermal/thermal_zone${_z}/temp" 2>/dev/null || echo 0)"
+		[ "$_v" -gt "$_cpu_t" ] 2>/dev/null && _cpu_t="$_v"
+	done
+	[ "$_cpu_t" -gt 0 ] || _cpu_t=30000
+	_now="$(date +%s 2>/dev/null || echo 0)"
+	_self_w="$(awk -v buv="$_bat_uv" -v bua="$_bat_ua" -v uon="$_usb_on" -v uuv="$_usb_uv" -v uua="$_usb_ua" 'BEGIN {
+		bv = buv / 1000.0; bi = bua / 1000.0;
+		bw = bv * bi; if (bw < 0) bw = -bw; bw /= 1000000.0;
+		uv = uuv / 1000.0; ui = uua / 1000.0; if (ui < 0) ui = -ui;
+		uw = (uv * ui) / 1000000.0;
+		online = (uon > 0) || (uv >= 4000.0);
+		otg = (bi < -100.0 && uv >= 4000.0 && ui >= 50.0);
+		if (otg) { sw = bw - (uw / 0.90); if (sw < 0.5) sw = 0.5; }
+		else if (online && bi > 80.0) { sw = uw - (bw / 0.90); if (sw < 0.5) sw = 0.5; }
+		else if (online) { sw = (uw > 0.3) ? uw : bw; }
+		else { sw = bw; }
+		printf "%.2f", sw
+	}')"
+	_cpu_c="$(awk -v t="$_cpu_t" 'BEGIN { printf "%d", t / 1000.0 + 0.5 }')"
+	_bat_c="$(awk -v t="$_bat_t" 'BEGIN { printf "%d", t / 10.0 + 0.5 }')"
+	_json="$(printf '{"running":0,"target_w":%s,"actual_w":%s,"duty_pct":0,"cpu_c":%d,"bat_c":%d,"rem_sec":0,"dur_min":%d,"throttled":0,"sched_idle":0,"reason":"%s","ts":%d}\n' \
+		"$TARGET_W" "$_self_w" "$_cpu_c" "$_bat_c" "$DUR_MIN" "$_reason" "$_now")"
+	printf '%s\n' "$_json" > "${OUT}.tmp.$$" && mv -f "${OUT}.tmp.$$" "$OUT"
+	printf '%s\n' "$_json"
+}
+
+do_stop() {
+	_p="$(alive_pid || :)"
+	if [ -n "$_p" ]; then
+		kill -TERM "$_p" 2>/dev/null || :
+		_i=0
+		while [ "$_i" -lt 12 ]; do
+			kill -0 "$_p" 2>/dev/null || break
+			usleep 50000 2>/dev/null || sleep 1
+			_i=$((_i + 1))
+		done
+		kill -KILL "$_p" 2>/dev/null || :
+	fi
+	[ -w /sys/power/wake_unlock ] && echo "u60_handwarmer" > /sys/power/wake_unlock 2>/dev/null || :
+	rm -f "$PIDF" 2>/dev/null || :
+	read_stopped_json ""
+}
+
+do_start() {
+	if [ -n "${2:-}" ] || [ -n "${3:-}" ]; then
+		save_conf "${2:-$TARGET_W}" "${3:-$DUR_MIN}"
+	fi
+	_p="$(alive_pid || :)"
+	if [ -n "$_p" ]; then
+		kill -HUP "$_p" 2>/dev/null || :
+		usleep 150000 2>/dev/null || sleep 1
+		[ -r "$OUT" ] && cat "$OUT" || read_stopped_json ""
+		return 0
+	fi
+	[ -x "$BIN" ] || { echo '{"running":0,"reason":"未安装核心组件"}' >&2; exit 1; }
+	"$BIN" "$TARGET_W" "$DUR_MIN" </dev/null >/dev/null 2>&1 9>&- &
+	_w=0
+	while [ "$_w" -lt 10 ]; do
+		if [ -r "$OUT" ] && grep -q '"running":1' "$OUT" 2>/dev/null; then
+			break
+		fi
+		usleep 60000 2>/dev/null || sleep 1
+		_w=$((_w + 1))
+	done
+	[ -r "$OUT" ] && cat "$OUT" || read_stopped_json ""
+}
+
+exec 9>"$LOCK"
+flock -w 5 9 || exit 0
+load_conf
+
+case "$ACTION" in
+	status)
+		if alive_pid >/dev/null 2>&1 && [ -r "$OUT" ]; then
+			_now="$(date +%s 2>/dev/null || echo 0)"
+			_mts="$(sed -n 's/.*"ts":\([0-9]*\).*/\1/p' "$OUT" | head -n 1)"; [ -n "$_mts" ] || _mts=0
+			if [ "$((_now - _mts))" -le 5 ]; then
+				cat "$OUT"
+				exit 0
+			fi
+		fi
+		read_stopped_json ""
+		;;
+	start)
+		do_start "$@"
+		;;
+	stop)
+		do_stop
+		;;
+	toggle)
+		if [ "${2:-0}" = "1" ]; then
+			do_start
+		else
+			do_stop
+		fi
+		;;
+	set)
+		save_conf "${2:-$TARGET_W}" "${3:-$DUR_MIN}"
+		_p="$(alive_pid || :)"
+		if [ -n "$_p" ]; then
+			kill -HUP "$_p" 2>/dev/null || :
+			usleep 150000 2>/dev/null || sleep 1
+			[ -r "$OUT" ] && cat "$OUT" || read_stopped_json ""
+		else
+			read_stopped_json ""
+		fi
+		;;
+	*)
+		echo "usage: $0 {status|start [w] [dur]|stop|toggle <1|0>|set <w> <dur>}" >&2
+		exit 1
+		;;
+esac

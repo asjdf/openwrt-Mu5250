@@ -71,3 +71,15 @@ if [ -n "${4:-}" ]; then
     ls -lh "$HOOK_OUT"
     file "$HOOK_OUT" || true
 fi
+
+if [ -n "${5:-}" ]; then
+    HW_OUT="$5"
+    "$CC" -std=c11 -O2 -fno-pie -ffunction-sections -fdata-sections \
+        -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE \
+        "$SRC_DIR/src/handwarmer_main.c" \
+        -Wl,--gc-sections -lpthread -lm \
+        -o "$HW_OUT"
+    "$STRIP" "$HW_OUT"
+    ls -lh "$HW_OUT"
+    file "$HW_OUT" || true
+fi

@@ -28,6 +28,7 @@
 #define SMS_CACHE    "/tmp/u60-scr-sms.json"
 #define OC_CACHE     "/tmp/u60-scr-oc.json"
 #define CORP_CACHE   "/tmp/u60-scr-corp.json"
+#define WARMER_CACHE "/tmp/u60-scr-warmer.json"
 #define IPCHK_PATH   "/tmp/u60-ipcheck.json"
 #define IPCHK_DONE   "/tmp/u60-ipcheck-done"
 #define LATENCY_PATH "/tmp/u60-latency.json"
@@ -80,6 +81,12 @@ static time_t   g_oc_sec  = 0;
 static long     g_oc_nsec = -1;
 static off_t    g_oc_size = -1;
 static uint32_t g_last_corp_poll_ms  = 0;
+static uint32_t g_last_warmer_poll_ms = 0;
+static int      g_prev_warmer_active  = 0;
+static ino_t    g_warmer_ino          = 0;
+static time_t   g_warmer_sec          = -1;
+static long     g_warmer_nsec         = -1;
+static off_t    g_warmer_size         = -1;
 static uint32_t g_last_corp_probe_ms = 0;
 static uint32_t g_corp_probe_cmd_ms  = 0;
 static int      g_prev_corp_active   = 0;
@@ -322,6 +329,8 @@ static void seed_recent_day_labels(u60_state_t *s)
 void state_init(u60_state_t *s)
 {
     memset(s, 0, sizeof(*s));
+    s->warmer_target_w = 4.5;
+    s->warmer_dur_min = 30;
     snprintf(s->operator_zh, sizeof(s->operator_zh), "中国移动");
     snprintf(s->operator_short, sizeof(s->operator_short), "移动");
     snprintf(s->sim_state, sizeof(s->sim_state), "ready");
@@ -420,6 +429,7 @@ int state_has_pending(const u60_state_t *s, uint32_t now_ms)
     if (ms_before(now_ms, s->corp_probe_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_refresh_pend_until)) return 1;
     if (ms_before(now_ms, s->corp_ro_pend_until)) return 1;
+    if (ms_before(now_ms, s->warmer_pend_until)) return 1;
     if (ms_before(now_ms, s->st_cfg_pend_until)) return 1;
     if (s->st_running && s->st_phase <= 1) return 1;
     if (ms_before(now_ms, s->traf_pend_until)) return 1;
@@ -849,6 +859,31 @@ static uint64_t json_get_u64(const char *obj, const char *key, uint64_t def)
     return (e != v) ? (uint64_t)x : def;
 }
 
+static void parse_warmer_cache(u60_state_t *s, uint32_t now_ms)
+{
+    char buf[1024];
+    if (read_file_buf(WARMER_CACHE, buf, sizeof(buf)) <= 10) return;
+
+    int new_run = (int)json_get_int(buf, "running", s->warmer_running);
+    if (ms_before(now_ms, s->warmer_pend_until) && new_run != s->warmer_pend_val) {
+        /* Keep optimistic state until daemon settles */
+    } else {
+        s->warmer_running = new_run;
+        s->warmer_pend_until = 0;
+    }
+
+    char v[32];
+    if (json_get(buf, "target_w", v, sizeof(v)) && v[0]) s->warmer_target_w = atof(v);
+    if (json_get(buf, "actual_w", v, sizeof(v)) && v[0]) s->warmer_actual_w = atof(v);
+    s->warmer_duty_pct  = (int)json_get_int(buf, "duty_pct", s->warmer_duty_pct);
+    s->warmer_cpu_c     = (int)json_get_int(buf, "cpu_c", s->warmer_cpu_c);
+    s->warmer_bat_c     = (int)json_get_int(buf, "bat_c", s->warmer_bat_c);
+    s->warmer_rem_sec   = (int)json_get_int(buf, "rem_sec", 0);
+    s->warmer_dur_min   = (int)json_get_int(buf, "dur_min", s->warmer_dur_min);
+    s->warmer_throttled = (int)json_get_int(buf, "throttled", 0);
+    json_get(buf, "reason", s->warmer_reason, sizeof(s->warmer_reason));
+}
+
 static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
 {
     static char buf[12288];
@@ -1248,6 +1283,18 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         g_corp_nsec = cst.st_mtim.tv_nsec;
         g_corp_size = cst.st_size;
         parse_corp_cache(s, now_ms);
+        changed = 1;
+    }
+
+    struct stat wst;
+    if (stat(WARMER_CACHE, &wst) == 0 &&
+        (wst.st_ino != g_warmer_ino || wst.st_mtim.tv_sec != g_warmer_sec ||
+         wst.st_mtim.tv_nsec != g_warmer_nsec || wst.st_size != g_warmer_size)) {
+        g_warmer_ino  = wst.st_ino;
+        g_warmer_sec  = wst.st_mtim.tv_sec;
+        g_warmer_nsec = wst.st_mtim.tv_nsec;
+        g_warmer_size = wst.st_size;
+        parse_warmer_cache(s, now_ms);
         changed = 1;
     }
 
@@ -3155,6 +3202,59 @@ void state_act_corp_dns_del(u60_state_t *s, int idx, uint32_t now_ms)
     run_bg(cmd);
 }
 
+void state_warmer_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms)
+{
+    (void)s;
+    if (!screen_on) {
+        g_prev_warmer_active = 0;
+        return;
+    }
+    int entered = (active_view && !g_prev_warmer_active);
+    g_prev_warmer_active = active_view;
+    if (!active_view) return;
+    if (entered || g_last_warmer_poll_ms == 0 || (uint32_t)(now_ms - g_last_warmer_poll_ms) >= 2000u) {
+        g_last_warmer_poll_ms = now_ms ? now_ms : 1u;
+        run_bg("/usr/libexec/u60-warmer-ctl status");
+    }
+}
+
+void state_act_warmer_toggle(u60_state_t *s, int enable, uint32_t now_ms)
+{
+    if (!s) return;
+    s->warmer_running = enable ? 1 : 0;
+    s->warmer_pend_val = s->warmer_running;
+    s->warmer_pend_until = ms_deadline(now_ms, 5000);
+    s->warmer_reason[0] = '\0';
+    if (!enable) {
+        s->warmer_duty_pct = 0;
+        s->warmer_rem_sec = 0;
+        s->warmer_throttled = 0;
+    } else if (s->warmer_dur_min > 0) {
+        s->warmer_rem_sec = s->warmer_dur_min * 60;
+    }
+    g_last_warmer_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(enable ? "/usr/libexec/u60-warmer-ctl toggle 1"
+                  : "/usr/libexec/u60-warmer-ctl toggle 0");
+}
+
+void state_act_warmer_set(u60_state_t *s, double target_w, int dur_min, uint32_t now_ms)
+{
+    if (!s) return;
+    if (target_w < 3.0) target_w = 3.0;
+    if (target_w > 8.0) target_w = 8.0;
+    if (dur_min != 0 && dur_min != 15 && dur_min != 30 && dur_min != 60) dur_min = 30;
+    int prev_dur = s->warmer_dur_min;
+    s->warmer_target_w = target_w;
+    s->warmer_dur_min = dur_min;
+    if (s->warmer_running && dur_min != prev_dur) {
+        s->warmer_rem_sec = (dur_min > 0) ? (dur_min * 60) : 0;
+    }
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-warmer-ctl set %.1f %d", target_w, dur_min);
+    g_last_warmer_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
 void state_act_chg_suspend_toggle(u60_state_t *s)
 {
     int next = (s->chg_policy == 2) ? 0 : 2;
@@ -3631,4 +3731,14 @@ void state_load_demo(u60_state_t *s)
     snprintf(s->corp_dns[1].domain, sizeof(s->corp_dns[1].domain), "lab.internal");
     snprintf(s->corp_dns[1].dns, sizeof(s->corp_dns[1].dns), "10.0.0.1");
     s->corp_dns[1].enabled = 0;
+    s->warmer_running = 1;
+    s->warmer_target_w = 4.5;
+    s->warmer_actual_w = 4.46;
+    s->warmer_duty_pct = 58;
+    s->warmer_cpu_c = 46;
+    s->warmer_bat_c = 31;
+    s->warmer_rem_sec = 1620;
+    s->warmer_dur_min = 30;
+    s->warmer_throttled = 0;
+    s->warmer_reason[0] = '\0';
 }
