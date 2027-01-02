@@ -16,7 +16,7 @@ SRC_DIR="$1"
 OUT_BIN="$2"
 
 CFLAGS=(
-    -std=c11 -O2 -fno-pie -ffunction-sections -fdata-sections
+    -std=c11 -O3 -march=armv8.2-a -fno-pie -ffunction-sections -fdata-sections
     -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE
     "-I$SRC_DIR/include"
     "-I$FT_DIR/include"
@@ -33,7 +33,7 @@ for s in backlight drm_disp json key_input qrcodegen touch_input gfx state ui_ma
     OBJS+=("$o")
 done
 
-"$CC" -O2 -no-pie "${OBJS[@]}" "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lm -lz \
+"$CC" -O3 -no-pie "${OBJS[@]}" "$FT_DIR/lib/libfreetype.a" -Wl,--gc-sections -lpthread -lm -lz \
     -L"$TGT_DIR/usr/lib" \
     -o "$OUT_BIN"
 "$STRIP" "$OUT_BIN"

@@ -158,6 +158,9 @@ void gfx_hit_clear(gfx_ctx_t *g);
 void gfx_hit_add(gfx_ctx_t *g, int x, int y, int w, int h, int action_id, int param);
 int  gfx_hit_test(const gfx_ctx_t *g, int tx, int ty, int *out_param);
 
+int  gfx_diff_update(const uint16_t *src, uint16_t *prev_buf, int force_full,
+                     int *out_y0, int *out_y1);
+void gfx_stage_buf_rows(const uint16_t *src, drm_disp_t *disp, int y0, int y1);
 void gfx_stage_fb(const gfx_ctx_t *g, drm_disp_t *disp);
 void gfx_present(const gfx_ctx_t *g, drm_disp_t *disp);
 int  gfx_dump_bmp(const gfx_ctx_t *g, const char *path);

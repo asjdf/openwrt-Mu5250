@@ -8,6 +8,7 @@
 #include "backlight.h"
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,11 +165,71 @@ static void shell_sq_escape(char *dst, size_t cap, const char *src)
     dst[o] = '\0';
 }
 
+#define RUN_BG_QCAP 32
+static pthread_mutex_t g_bg_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_bg_cv  = PTHREAD_COND_INITIALIZER;
+static char            g_bg_q[RUN_BG_QCAP][1024];
+static int             g_bg_head = 0, g_bg_tail = 0, g_bg_started = 0;
+
+static void *run_bg_worker(void *arg)
+{
+    (void)arg;
+    char cmd[1024];
+    char full[1100];
+    for (;;) {
+        pthread_mutex_lock(&g_bg_mtx);
+        while (g_bg_head == g_bg_tail)
+            pthread_cond_wait(&g_bg_cv, &g_bg_mtx);
+        snprintf(cmd, sizeof(cmd), "%s", g_bg_q[g_bg_head]);
+        g_bg_head = (g_bg_head + 1) % RUN_BG_QCAP;
+        pthread_mutex_unlock(&g_bg_mtx);
+
+        snprintf(full, sizeof(full), "(%s) </dev/null >/dev/null 2>&1 &", cmd);
+        if (system(full) < 0) {}
+    }
+    return NULL;
+}
+
 static void run_bg(const char *cmd)
 {
-    char full[1024];
-    snprintf(full, sizeof(full), "(%s) </dev/null >/dev/null 2>&1 &", cmd);
-    if (system(full) < 0) {}
+    if (!cmd || !*cmd) return;
+    int fallback = 0;
+    pthread_mutex_lock(&g_bg_mtx);
+    if (!g_bg_started) {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&tid, &attr, run_bg_worker, NULL) == 0) {
+            g_bg_started = 1;
+        } else {
+            fallback = 1;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    if (!fallback) {
+        int dup = 0;
+        for (int i = g_bg_head; i != g_bg_tail; i = (i + 1) % RUN_BG_QCAP) {
+            if (strcmp(g_bg_q[i], cmd) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            int next = (g_bg_tail + 1) % RUN_BG_QCAP;
+            if (next != g_bg_head) {
+                snprintf(g_bg_q[g_bg_tail], sizeof(g_bg_q[0]), "%s", cmd);
+                g_bg_tail = next;
+                pthread_cond_signal(&g_bg_cv);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_bg_mtx);
+    if (fallback) {
+        char full[1100];
+        snprintf(full, sizeof(full), "(%s) </dev/null >/dev/null 2>&1 &", cmd);
+        if (system(full) < 0) {}
+    }
 }
 
 static int read_file_buf(const char *path, char *buf, size_t cap)

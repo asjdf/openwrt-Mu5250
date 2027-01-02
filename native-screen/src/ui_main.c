@@ -15,6 +15,8 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -717,6 +719,17 @@ typedef struct {
     char     dns_edit_ip[20];
     int      guest_reveal_key;
     char     cli_sel_mac[20];
+    float    page_anim_dx;
+    int      page_anim_target;
+    int      page_anim_next;
+    int      page_anim;
+    float    scroll_f;
+    float    scroll_vel;
+    float    shade_scroll_f;
+    float    shade_scroll_vel;
+    int      edge_back_dx;
+    int      press_vis;
+    int      press_x, press_y, press_w, press_h;
     char     toast[96];
     uint32_t toast_until;
 } ui_nav_t;
@@ -8253,6 +8266,125 @@ static void handle_cover_notif_swipe(ui_nav_t *nv, const u60_state_t *s, int dx,
     }
 }
 
+/* ---- Offscreen Motion Compositor Caches (Swipe & Cover/Shade Slide) ---- */
+#define SWIPE_Y0 28
+#define SWIPE_H  434
+
+static uint16_t g_swipe_cur[GFX_W * SWIPE_H];
+static uint16_t g_swipe_adj[GFX_W * SWIPE_H];
+static int      g_swipe_cur_pg = -1;
+static int      g_swipe_adj_pg = -1;
+static int      g_swipe_theme  = -1;
+
+static uint16_t g_sheet_under[GFX_W * GFX_H];
+static uint16_t g_sheet_top[GFX_W * GFX_H];
+static int      g_sheet_valid = 0; /* 0=invalid, 1=cover, 2=shade */
+static int      g_sheet_theme = -1;
+
+static void invalidate_motion_caches(void)
+{
+    g_swipe_cur_pg = -1;
+    g_swipe_adj_pg = -1;
+    g_sheet_valid  = 0;
+}
+
+static inline uint32_t ui_div255(uint32_t x)
+{
+    x += 128u;
+    return (x + (x >> 8)) >> 8;
+}
+
+static void darken_row_565(uint16_t *dst, const uint16_t *src, int count, int scrim_a)
+{
+    if (scrim_a <= 0) {
+        memcpy(dst, src, (size_t)count * sizeof(uint16_t));
+        return;
+    }
+    if (scrim_a > 255) scrim_a = 255;
+    uint32_t inv = (uint32_t)(255 - scrim_a);
+    uint32_t sr = 4u * (uint32_t)scrim_a;
+    uint32_t sg = 6u * (uint32_t)scrim_a;
+    uint32_t sb = 12u * (uint32_t)scrim_a;
+    for (int i = 0; i < count; i++) {
+        uint32_t p = src[i];
+        uint32_t r5 = (p >> 11) & 0x1fu;
+        uint32_t g6 = (p >> 5) & 0x3fu;
+        uint32_t b5 = p & 0x1fu;
+        uint32_t br = (r5 << 3) | (r5 >> 2);
+        uint32_t bg = (g6 << 2) | (g6 >> 4);
+        uint32_t bb = (b5 << 3) | (b5 >> 2);
+        uint32_t r = ui_div255(sr + br * inv);
+        uint32_t gc = ui_div255(sg + bg * inv);
+        uint32_t b = ui_div255(sb + bb * inv);
+        dst[i] = (uint16_t)((ui_div255(r * 31u) << 11) |
+                            (ui_div255(gc * 63u) << 5) |
+                            ui_div255(b * 31u));
+    }
+}
+
+static void composite_sheet_frame(gfx_ctx_t *g, const uint16_t *under, const uint16_t *top,
+                                  int y_off, int scrim_a)
+{
+    int vis_h = GFX_H + y_off;
+    if (vis_h < 0) vis_h = 0;
+    if (vis_h > GFX_H) vis_h = GFX_H;
+
+    const int rad = 20;
+    int flat_end = vis_h - rad;
+    if (flat_end < 0) flat_end = 0;
+
+    for (int y = 0; y < flat_end; y++) {
+        int sy = y - y_off;
+        memcpy(&g->buf[y * GFX_W], &top[sy * GFX_W], (size_t)GFX_W * sizeof(uint16_t));
+    }
+
+    for (int y = flat_end; y < vis_h; y++) {
+        int sy = y - y_off;
+        const uint16_t *trow = &top[sy * GFX_W];
+        const uint16_t *urow = &under[y * GFX_W];
+        uint16_t *drow = &g->buf[y * GFX_W];
+        float dy = (float)y - (float)(vis_h - rad) + 0.5f;
+        int inset = 0;
+        if (dy > 0.0f && dy < (float)rad) {
+            float chord = sqrtf((float)(rad * rad) - dy * dy);
+            inset = rad - (int)floorf(chord);
+            if (inset < 0) inset = 0;
+            if (inset > rad) inset = rad;
+        } else if (dy >= (float)rad) {
+            inset = rad;
+        }
+        if (inset > 0) {
+            darken_row_565(drow, urow, inset, scrim_a);
+            darken_row_565(drow + (GFX_W - inset), urow + (GFX_W - inset), inset, scrim_a);
+        }
+        int mid = GFX_W - inset * 2;
+        if (mid > 0) {
+            memcpy(drow + inset, trow + inset, (size_t)mid * sizeof(uint16_t));
+        }
+        if (y == vis_h - 1 && mid > 0) {
+            for (int x = inset; x < GFX_W - inset; x++) {
+                uint32_t p = drow[x];
+                uint32_t r5 = (p >> 11) & 0x1fu;
+                uint32_t g6 = (p >> 5) & 0x3fu;
+                uint32_t b5 = p & 0x1fu;
+                uint32_t br = (r5 << 3) | (r5 >> 2);
+                uint32_t bg = (g6 << 2) | (g6 >> 4);
+                uint32_t bb = (b5 << 3) | (b5 >> 2);
+                uint32_t r = ui_div255(255u * 40u + br * 215u);
+                uint32_t gc = ui_div255(255u * 40u + bg * 215u);
+                uint32_t b = ui_div255(255u * 40u + bb * 215u);
+                drow[x] = (uint16_t)((ui_div255(r * 31u) << 11) |
+                                     (ui_div255(gc * 63u) << 5) |
+                                     ui_div255(b * 31u));
+            }
+        }
+    }
+
+    for (int y = vis_h; y < GFX_H; y++) {
+        darken_row_565(&g->buf[y * GFX_W], &under[y * GFX_W], GFX_W, scrim_a);
+    }
+}
+
 static void draw_under_cover_content(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s,
                                      int drag_dx, uint32_t now_ms, const gfx_theme_t *th)
 {
@@ -8263,23 +8395,74 @@ static void draw_under_cover_content(gfx_ctx_t *g, ui_nav_t *nv, const u60_state
         draw_main_statusbar(g, s, th);
         draw_subpage(g, nv, s, now_ms, th);
     } else {
-        draw_main_statusbar(g, s, th);
-        gfx_set_clip(g, 0, 28, GFX_W, 434);
         if (drag_dx == 0) {
+            draw_main_statusbar(g, s, th);
+            gfx_set_clip(g, 0, SWIPE_Y0, GFX_W, SWIPE_H);
             draw_main_page(g, nv->page, s, nv, now_ms, th);
+            gfx_reset_clip(g);
+            draw_page_dots(g, nv->page, th);
         } else {
-            gfx_set_offset(g, drag_dx, 0);
-            draw_main_page(g, nv->page, s, nv, now_ms, th);
+            if (drag_dx <= -GFX_W) drag_dx = -(GFX_W - 1);
+            if (drag_dx >= GFX_W)  drag_dx = GFX_W - 1;
             int adj = (drag_dx < 0)
                 ? ((nv->page + 1) % NUM_PAGES)
                 : ((nv->page + NUM_PAGES - 1) % NUM_PAGES);
-            gfx_set_offset(g, drag_dx + ((drag_dx < 0) ? GFX_W : -GFX_W), 0);
-            draw_main_page(g, adj, s, nv, now_ms, th);
-            gfx_set_offset(g, 0, 0);
+
+            if (g_swipe_theme != s->theme_idx) {
+                g_swipe_cur_pg = -1;
+                g_swipe_adj_pg = -1;
+                g_swipe_theme  = s->theme_idx;
+            }
+            if (g_swipe_cur_pg != nv->page) {
+                if (g_swipe_adj_pg == nv->page) {
+                    memcpy(g_swipe_cur, g_swipe_adj, sizeof(g_swipe_cur));
+                    g_swipe_adj_pg = -1;
+                } else {
+                    gfx_draw_wallpaper(g, s->theme_idx);
+                    gfx_set_clip(g, 0, SWIPE_Y0, GFX_W, SWIPE_H);
+                    gfx_set_offset(g, 0, 0);
+                    draw_main_page(g, nv->page, s, nv, now_ms, th);
+                    gfx_reset_clip(g);
+                    memcpy(g_swipe_cur, &g->buf[SWIPE_Y0 * GFX_W], sizeof(g_swipe_cur));
+                }
+                g_swipe_cur_pg = nv->page;
+            }
+            if (g_swipe_adj_pg != adj) {
+                gfx_draw_wallpaper(g, s->theme_idx);
+                gfx_set_clip(g, 0, SWIPE_Y0, GFX_W, SWIPE_H);
+                gfx_set_offset(g, 0, 0);
+                draw_main_page(g, adj, s, nv, now_ms, th);
+                gfx_reset_clip(g);
+                memcpy(g_swipe_adj, &g->buf[SWIPE_Y0 * GFX_W], sizeof(g_swipe_adj));
+                g_swipe_adj_pg = adj;
+            }
+
+            gfx_draw_wallpaper(g, s->theme_idx);
+            draw_main_statusbar(g, s, th);
+            if (drag_dx < 0) {
+                int w1 = GFX_W + drag_dx;
+                int w2 = -drag_dx;
+                for (int r = 0; r < SWIPE_H; r++) {
+                    uint16_t *dst = &g->buf[(SWIPE_Y0 + r) * GFX_W];
+                    const uint16_t *c_row = &g_swipe_cur[r * GFX_W];
+                    const uint16_t *a_row = &g_swipe_adj[r * GFX_W];
+                    memcpy(dst, c_row + w2, (size_t)w1 * sizeof(uint16_t));
+                    memcpy(dst + w1, a_row, (size_t)w2 * sizeof(uint16_t));
+                }
+            } else {
+                int w1 = drag_dx;
+                int w2 = GFX_W - drag_dx;
+                for (int r = 0; r < SWIPE_H; r++) {
+                    uint16_t *dst = &g->buf[(SWIPE_Y0 + r) * GFX_W];
+                    const uint16_t *c_row = &g_swipe_cur[r * GFX_W];
+                    const uint16_t *a_row = &g_swipe_adj[r * GFX_W];
+                    memcpy(dst, a_row + w2, (size_t)w1 * sizeof(uint16_t));
+                    memcpy(dst + w1, c_row, (size_t)w2 * sizeof(uint16_t));
+                }
+            }
             gfx_hit_clear(g);
+            draw_page_dots(g, nv->page, th);
         }
-        gfx_reset_clip(g);
-        draw_page_dots(g, nv->page, th);
     }
 }
 
@@ -8295,51 +8478,84 @@ static void render_frame(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, int d
         if (cy_off > 0) cy_off = 0;
 
         if (cy_off < 0) {
-            /* Render home/PIN underneath first, then progressive scrim, then sliding cover sheet */
-            draw_under_cover_content(g, nv, s, 0, now_ms, th);
-            int scrim_a = (int)(165.0f * (1.0f + (float)cy_off / (float)GFX_H));
-            if (scrim_a > 0)
-                gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 12), scrim_a);
-            gfx_hit_clear(g);
-
             int vis_h = GFX_H + cy_off;
-            if (vis_h > 2) {
-                gfx_set_clip(g, 0, 0, GFX_W, vis_h);
-                gfx_draw_mini_wallpaper(g, 0, cy_off, GFX_W, GFX_H, 20, s->theme_idx);
-                gfx_set_offset(g, 0, cy_off);
-                draw_cover_screen(g, nv, s, drag_dx, th);
-                gfx_set_offset(g, 0, 0);
-                gfx_reset_clip(g);
+            int scrim_a = (int)(165.0f * (1.0f + (float)cy_off / (float)GFX_H));
+            if (drag_dx == 0 && vis_h > 2) {
+                if (g_sheet_valid != 1 || g_sheet_theme != s->theme_idx) {
+                    gfx_begin(g);
+                    gfx_draw_wallpaper(g, s->theme_idx);
+                    draw_under_cover_content(g, nv, s, 0, now_ms, th);
+                    memcpy(g_sheet_under, g->buf, sizeof(g_sheet_under));
+
+                    gfx_begin(g);
+                    gfx_draw_wallpaper(g, s->theme_idx);
+                    draw_cover_screen(g, nv, s, 0, th);
+                    memcpy(g_sheet_top, g->buf, sizeof(g_sheet_top));
+                    g_sheet_valid = 1;
+                    g_sheet_theme = s->theme_idx;
+                }
+                gfx_hit_clear(g);
+                composite_sheet_frame(g, g_sheet_under, g_sheet_top, cy_off, scrim_a);
+            } else {
+                draw_under_cover_content(g, nv, s, 0, now_ms, th);
+                if (scrim_a > 0)
+                    gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 12), scrim_a);
+                gfx_hit_clear(g);
+                if (vis_h > 2) {
+                    gfx_set_clip(g, 0, 0, GFX_W, vis_h);
+                    gfx_draw_mini_wallpaper(g, 0, cy_off, GFX_W, GFX_H, 20, s->theme_idx);
+                    gfx_set_offset(g, 0, cy_off);
+                    draw_cover_screen(g, nv, s, drag_dx, th);
+                    gfx_set_offset(g, 0, 0);
+                    gfx_reset_clip(g);
+                }
             }
         } else {
             draw_cover_screen(g, nv, s, drag_dx, th);
         }
     } else {
-        draw_under_cover_content(g, nv, s, drag_dx, now_ms, th);
-
-        /* Pull-Down Status Bar & Notification Center (Strictly disabled on Lockscreen) */
-        if (!nv->locked && !nv->pin_edit &&
-            (nv->in_shade || nv->shade_anim != 0 || nv->shade_y > -(float)(GFX_H - 2))) {
+        int shade_sliding = (!nv->locked && !nv->pin_edit &&
+                             (nv->shade_anim != 0 || nv->shade_y > -(float)(GFX_H - 2)) &&
+                             (int)nv->shade_y < 0);
+        if (shade_sliding) {
             int sy_off = (int)nv->shade_y;
             if (sy_off < -GFX_H) sy_off = -GFX_H;
-            if (sy_off > 0) sy_off = 0;
             int vis_h = GFX_H + sy_off;
+            int scrim_a = (188 * vis_h) / GFX_H;
             if (vis_h > 2) {
-                int scrim_a = (188 * vis_h) / GFX_H;
-                if (scrim_a > 0)
-                    gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 12), scrim_a);
-                gfx_hit_clear(g);
+                if (g_sheet_valid != 2 || g_sheet_theme != s->theme_idx) {
+                    gfx_begin(g);
+                    gfx_draw_wallpaper(g, s->theme_idx);
+                    draw_under_cover_content(g, nv, s, 0, now_ms, th);
+                    memcpy(g_sheet_under, g->buf, sizeof(g_sheet_under));
 
-                gfx_set_clip(g, 0, 0, GFX_W, vis_h);
-                gfx_draw_mini_wallpaper(g, 0, sy_off, GFX_W, GFX_H, 20, s->theme_idx);
-                gfx_round_rect(g, 0, sy_off, GFX_W, GFX_H, 20,
+                    gfx_begin(g);
+                    gfx_draw_wallpaper(g, s->theme_idx);
+                    gfx_fill_rect(g, 0, 0, GFX_W, GFX_H,
+                                  th->is_light ? RGB(236, 242, 250) : RGB(8, 13, 24),
+                                  th->is_light ? 145 : 138);
+                    draw_pull_shade(g, nv, s, now_ms, th);
+                    memcpy(g_sheet_top, g->buf, sizeof(g_sheet_top));
+                    g_sheet_valid = 2;
+                    g_sheet_theme = s->theme_idx;
+                }
+                gfx_hit_clear(g);
+                composite_sheet_frame(g, g_sheet_under, g_sheet_top, sy_off, scrim_a);
+            } else {
+                draw_under_cover_content(g, nv, s, drag_dx, now_ms, th);
+            }
+        } else {
+            draw_under_cover_content(g, nv, s, drag_dx, now_ms, th);
+
+            if (!nv->locked && !nv->pin_edit && nv->in_shade) {
+                gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 12), 188);
+                gfx_hit_clear(g);
+                gfx_draw_mini_wallpaper(g, 0, 0, GFX_W, GFX_H, 20, s->theme_idx);
+                gfx_round_rect(g, 0, 0, GFX_W, GFX_H, 20,
                                th->is_light ? RGB(236, 242, 250) : RGB(8, 13, 24),
                                th->is_light ? 145 : 138,
                                RGB(255, 255, 255), 34);
-                gfx_set_offset(g, 0, sy_off);
                 draw_pull_shade(g, nv, s, now_ms, th);
-                gfx_set_offset(g, 0, 0);
-                gfx_reset_clip(g);
             }
         }
     }
@@ -8350,6 +8566,24 @@ static void render_frame(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, int d
     if (nv->dns_kb_open) draw_dns_kb_modal(g, s, nv, now_ms, th);
     if (nv->pwr_sheet) draw_power_sheet(g, nv, now_ms, th);
     if (is_voice_call_active(s)) draw_call_modal(g, s, now_ms, th);
+
+    /* Subtle immediate press-down highlight for tactile feedback */
+    if (nv->press_vis && nv->press_w > 0 && nv->press_h > 0) {
+        gfx_col_t pc = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
+        int pa = th->is_light ? 18 : 26;
+        gfx_round_rect(g, nv->press_x, nv->press_y, nv->press_w, nv->press_h, 12, pc, pa, 0, 0);
+    }
+
+    /* Left-edge back swipe indicator pill on subpages */
+    if (nv->subpage != SUB_NONE && nv->edge_back_dx > 0) {
+        int edx = nv->edge_back_dx;
+        int px = -24 + (edx > 56 ? 28 : (edx / 2));
+        int armed = (edx >= 52);
+        gfx_col_t bg = armed ? th->accent : RGB(15, 23, 42);
+        gfx_round_rect(g, px, 212, 30, 56, 15, bg, armed ? 235 : 195, RGB(255, 255, 255), 85);
+        gfx_line_aa(g, (float)(px + 18), 232.0f, (float)(px + 11), 240.0f, 2.0f, RGB(255, 255, 255), 245);
+        gfx_line_aa(g, (float)(px + 11), 240.0f, (float)(px + 18), 248.0f, 2.0f, RGB(255, 255, 255), 245);
+    }
 
     if (nv->toast[0] && ms_before(now_ms, nv->toast_until)) {
         int tw = gfx_text_width(FONT_UI, 12, nv->toast) + 28;
@@ -9817,6 +10051,258 @@ static void wake_screen_now(gfx_ctx_t *g, drm_disp_t *disp, ui_nav_t *nv, u60_st
         sysfs_write_fast(SITRONIX_STMT, "1\n");
 }
 
+/* ---- Dedicated Async Display Presenter Thread ("Latest-Frame-Wins" Mailbox) ---- */
+typedef struct {
+    drm_disp_t     *disp;
+    pthread_t       tid;
+    pthread_mutex_t mtx;
+    pthread_cond_t  cv_work;
+    pthread_cond_t  cv_idle;
+    int             running;
+    int             busy;
+    int             has_pending;
+    int             quit;
+    int             partial_dirty;
+    int             perf_log;
+    uint16_t        pending_buf[GFX_W * GFX_H];
+    uint16_t        prev_buf[GFX_W * GFX_H];
+    uint16_t        work_buf[GFX_W * GFX_H];
+    uint32_t        prev_epoch;
+    int             prev_w, prev_h;
+    uint32_t        perf_frames;
+    uint64_t        perf_stage_us;
+    uint64_t        perf_dirty_us;
+    uint64_t        perf_window_us;
+} disp_presenter_t;
+
+static uint64_t mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void *presenter_thread(void *arg)
+{
+    disp_presenter_t *p = (disp_presenter_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&p->mtx);
+        while (!p->has_pending && !p->quit)
+            pthread_cond_wait(&p->cv_work, &p->mtx);
+        if (p->quit && !p->has_pending) {
+            p->busy = 0;
+            pthread_cond_broadcast(&p->cv_idle);
+            pthread_mutex_unlock(&p->mtx);
+            break;
+        }
+        memcpy(p->work_buf, p->pending_buf, sizeof(p->work_buf));
+        p->has_pending = 0;
+        p->busy = 1;
+        uint32_t prev_ep = p->prev_epoch;
+        int prev_w = p->prev_w, prev_h = p->prev_h;
+        pthread_mutex_unlock(&p->mtx);
+
+        drm_disp_t *d = p->disp;
+        if (d && d->fb && d->crtc_active) {
+            int W = d->width < GFX_W ? d->width : GFX_W;
+            int H = d->height < GFX_H ? d->height : GFX_H;
+            int force_full = (d->fb_epoch == 0 || d->fb_epoch != prev_ep || W != prev_w || H != prev_h);
+            int y0 = 0, y1 = H - 1;
+            if (gfx_diff_update(p->work_buf, p->prev_buf, force_full, &y0, &y1)) {
+                uint64_t t0 = mono_us();
+                gfx_stage_buf_rows(p->work_buf, d, y0, y1);
+                uint64_t t1 = mono_us();
+                if (p->partial_dirty) {
+#if DEVUI_ROTATE_180
+                    int py0 = (d->height - 1) - y1;
+                    int py1 = (d->height - 1) - y0;
+                    drm_disp_dirty(d, 0, py0, d->width - 1, py1);
+#else
+                    drm_disp_dirty(d, 0, y0, d->width - 1, y1);
+#endif
+                } else {
+                    drm_disp_dirty(d, 0, 0, d->width - 1, d->height - 1);
+                }
+                uint64_t t2 = mono_us();
+
+                pthread_mutex_lock(&p->mtx);
+                if (p->prev_epoch != 0 || d->fb_epoch != 0)
+                    p->prev_epoch = d->fb_epoch ? d->fb_epoch : 1u;
+                p->prev_w = W;
+                p->prev_h = H;
+                if (p->perf_log) {
+                    if (p->perf_window_us == 0) p->perf_window_us = t0;
+                    p->perf_stage_us += (t1 - t0);
+                    p->perf_dirty_us += (t2 - t1);
+                    p->perf_frames++;
+                    if (p->perf_frames >= 30) {
+                        double dt_s = (double)(t2 - p->perf_window_us) * 1e-6;
+                        if (dt_s < 0.001) dt_s = 0.001;
+                        fprintf(stderr, "u60-perf: fps=%.1f stage=%.2fms dirtyfb=%.2fms rows=%d..%d\n",
+                                (double)p->perf_frames / dt_s,
+                                (double)p->perf_stage_us / (double)p->perf_frames / 1000.0,
+                                (double)p->perf_dirty_us / (double)p->perf_frames / 1000.0,
+                                y0, y1);
+                        p->perf_frames = 0;
+                        p->perf_stage_us = 0;
+                        p->perf_dirty_us = 0;
+                        p->perf_window_us = t2;
+                    }
+                }
+                pthread_mutex_unlock(&p->mtx);
+            }
+        }
+
+        pthread_mutex_lock(&p->mtx);
+        p->busy = 0;
+        if (!p->has_pending)
+            pthread_cond_broadcast(&p->cv_idle);
+        pthread_mutex_unlock(&p->mtx);
+    }
+    return NULL;
+}
+
+static void disp_presenter_start(disp_presenter_t *p, drm_disp_t *disp, const gfx_ctx_t *initial_g)
+{
+    memset(p, 0, sizeof(*p));
+    p->disp = disp;
+    pthread_mutex_init(&p->mtx, NULL);
+    pthread_cond_init(&p->cv_work, NULL);
+    pthread_cond_init(&p->cv_idle, NULL);
+    const char *pd = getenv("U60_PARTIAL_DIRTY");
+    p->partial_dirty = (pd && pd[0] == 1) ? 1 : 0;
+    const char *pl = getenv("U60_PERF_LOG");
+    p->perf_log = (pl && pl[0] == 1) ? 1 : 0;
+    if (initial_g && disp) {
+        memcpy(p->prev_buf, initial_g->buf, sizeof(p->prev_buf));
+        p->prev_epoch = disp->fb_epoch ? disp->fb_epoch : 1u;
+        p->prev_w = disp->width < GFX_W ? disp->width : GFX_W;
+        p->prev_h = disp->height < GFX_H ? disp->height : GFX_H;
+    }
+    if (pthread_create(&p->tid, NULL, presenter_thread, p) == 0)
+        p->running = 1;
+}
+
+static void disp_presenter_submit(disp_presenter_t *p, const gfx_ctx_t *g)
+{
+    if (!p || !g) return;
+    if (!p->running) {
+        gfx_present(g, p->disp);
+        return;
+    }
+    pthread_mutex_lock(&p->mtx);
+    memcpy(p->pending_buf, g->buf, sizeof(p->pending_buf));
+    p->has_pending = 1;
+    pthread_cond_signal(&p->cv_work);
+    pthread_mutex_unlock(&p->mtx);
+}
+
+static void disp_presenter_sync(disp_presenter_t *p)
+{
+    if (!p || !p->running) return;
+    pthread_mutex_lock(&p->mtx);
+    while (p->has_pending || p->busy)
+        pthread_cond_wait(&p->cv_idle, &p->mtx);
+    pthread_mutex_unlock(&p->mtx);
+}
+
+static void disp_presenter_reset_epoch(disp_presenter_t *p)
+{
+    if (!p) return;
+    if (p->running) pthread_mutex_lock(&p->mtx);
+    p->prev_epoch = 0;
+    if (p->running) pthread_mutex_unlock(&p->mtx);
+}
+
+static void disp_presenter_stop(disp_presenter_t *p)
+{
+    if (!p) return;
+    if (p->running) {
+        pthread_mutex_lock(&p->mtx);
+        p->quit = 1;
+        pthread_cond_signal(&p->cv_work);
+        pthread_mutex_unlock(&p->mtx);
+        pthread_join(p->tid, NULL);
+        p->running = 0;
+    }
+    pthread_cond_destroy(&p->cv_idle);
+    pthread_cond_destroy(&p->cv_work);
+    pthread_mutex_destroy(&p->mtx);
+}
+
+static void run_bench(gfx_ctx_t *g, ui_nav_t *nv, u60_state_t *st)
+{
+    const int N = 50;
+    uint32_t now = mono_ms();
+    static uint16_t mock_fb[GFX_W * GFX_H];
+    static uint16_t mock_prev[GFX_W * GFX_H];
+    drm_disp_t md;
+    memset(&md, 0, sizeof(md));
+    md.fb = mock_fb;
+    md.width = GFX_W;
+    md.height = GFX_H;
+    md.pitch = GFX_W * 2;
+    md.pitch_px = GFX_W;
+
+    nv->in_cover = 0; nv->locked = 0; nv->in_shade = 0;
+    nv->subpage = SUB_NONE; nv->cover_y = 0.0f; nv->shade_y = -(float)GFX_H;
+
+    printf("=== u60-screen-ui bench (%d warm iterations) ===\n", N);
+    for (int pg = 0; pg < NUM_PAGES; pg++) {
+        nv->page = pg;
+        invalidate_motion_caches();
+        render_frame(g, nv, st, 0, now);
+        uint64_t t0 = mono_us();
+        for (int i = 0; i < N; i++)
+            render_frame(g, nv, st, 0, now + (uint32_t)i);
+        uint64_t dt = mono_us() - t0;
+        printf("page_%d_render      : %.2f ms/frame\n", pg, (double)dt / (double)N / 1000.0);
+    }
+
+    nv->page = 1;
+    invalidate_motion_caches();
+    render_frame(g, nv, st, -110, now);
+    uint64_t ts0 = mono_us();
+    for (int i = 0; i < N; i++)
+        render_frame(g, nv, st, -10 - (i * 4) % 240, now + (uint32_t)i);
+    uint64_t dts = mono_us() - ts0;
+    printf("swipe_compositor   : %.2f ms/frame\n", (double)dts / (double)N / 1000.0);
+
+    nv->page = 1; nv->in_shade = 0; nv->shade_anim = 1; nv->shade_y = -200.0f;
+    invalidate_motion_caches();
+    render_frame(g, nv, st, 0, now);
+    uint64_t th0 = mono_us();
+    for (int i = 0; i < N; i++) {
+        nv->shade_y = -420.0f + (float)((i * 8) % 380);
+        render_frame(g, nv, st, 0, now + (uint32_t)i);
+    }
+    uint64_t dth = mono_us() - th0;
+    printf("shade_compositor   : %.2f ms/frame\n", (double)dth / (double)N / 1000.0);
+
+    nv->shade_anim = 0; nv->shade_y = -(float)GFX_H;
+    render_frame(g, nv, st, 0, now);
+    uint64_t td0 = mono_us();
+    for (int i = 0; i < N; i++) {
+        int y0 = 0, y1 = GFX_H - 1;
+        gfx_diff_update(g->buf, mock_prev, 1, &y0, &y1);
+        gfx_stage_buf_rows(g->buf, &md, y0, y1);
+    }
+    uint64_t dtd = mono_us() - td0;
+    printf("diff_stage_full180 : %.2f ms/frame\n", (double)dtd / (double)N / 1000.0);
+
+    memcpy(mock_prev, g->buf, sizeof(mock_prev));
+    g->buf[200 * GFX_W + 10] ^= 0x1;
+    uint64_t tp0 = mono_us();
+    for (int i = 0; i < N; i++) {
+        int y0 = 0, y1 = 0;
+        mock_prev[200 * GFX_W + 10] ^= 0x1;
+        if (gfx_diff_update(g->buf, mock_prev, 0, &y0, &y1))
+            gfx_stage_buf_rows(g->buf, &md, y0, y1);
+    }
+    uint64_t dtp = mono_us() - tp0;
+    printf("diff_stage_1row180 : %.2f ms/frame\n", (double)dtp / (double)N / 1000.0);
+}
+
 int main(int argc, char **argv)
 {
     const char *dump_bmp = NULL;
@@ -9824,6 +10310,7 @@ int main(int argc, char **argv)
     int dump_theme = -1;
     int dump_scroll = 0;
     int demo_mode = 0;
+    int bench_mode = 0;
     int demo_rep = -1;
     int demo_data = -1;
     int demo_pkind = -1;
@@ -9834,6 +10321,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--theme") && i + 1 < argc) dump_theme = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--scroll") && i + 1 < argc) dump_scroll = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--demo")) demo_mode = 1;
+        else if (!strcmp(argv[i], "--bench")) { bench_mode = 1; demo_mode = 1; }
         else if (!strcmp(argv[i], "--demo-rep") && i + 1 < argc) demo_rep = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--demo-data") && i + 1 < argc) demo_data = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--demo-pkind") && i + 1 < argc) demo_pkind = atoi(argv[++i]);
@@ -9924,6 +10412,12 @@ int main(int argc, char **argv)
     } else if (demo_mode && st.sms_n >= 3) {
         /* Demo: mark oldest SMS read so 2 of 3 remain unread for badge & lockscreen verification */
         mark_sms_read(&nv, &st.sms[2]);
+    }
+
+    if (bench_mode) {
+        run_bench(&g, &nv, &st);
+        gfx_fonts_close();
+        return 0;
     }
 
     if (dump_bmp) {
@@ -10101,10 +10595,16 @@ int main(int argc, char **argv)
         }
     }
 
+    (void)setpriority(PRIO_PROCESS, 0, -10);
+
+    static disp_presenter_t pres;
+    disp_presenter_start(&pres, &disp, &g);
+
     int screen_on = 1;
     int passive_wake = 0;
     int dirty = 1;
     uint32_t last_input_ms = mono_ms();
+    uint32_t last_touch_act_ms = 0;
 
     /* Reliable DT2W state */
     int sleep_was_pressed = 0;
@@ -10116,6 +10616,7 @@ int main(int argc, char **argv)
      * 5=shade_bright, 6=shade_open, 7=shade_notif_left, 8=shade_close, 9=shade_scroll */
     int t_active = 0, drag_mode = 0;
     int down_x = 0, down_y = 0, cur_x = 0, cur_y = 0, start_scroll = 0;
+    int drag_anchor_x = 0, drag_anchor_y = 0;
     uint32_t down_ms = 0;
     uint32_t last_anim_ms = mono_ms();
 
@@ -10183,8 +10684,11 @@ int main(int argc, char **argv)
                     passive_wake = 1;
                     if (has_touch) touch_input_clear_taps(&touch);
                     /* Wake idle Wi-Fi on Voice Call or USB plug-in; keep Wi-Fi asleep on passive SMS wake! */
+                    disp_presenter_sync(&pres);
                     wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0,
                                     (wake_call || wake_usb) ? 1 : 0);
+                    disp_presenter_reset_epoch(&pres);
+                    invalidate_motion_caches();
                 } else {
                     last_input_ms = now;
                     sync_external_sms_state(&nv);
@@ -10210,18 +10714,26 @@ int main(int argc, char **argv)
             sleep_was_pressed = 0;
             last_sleep_down_ms = 0;
             swallow_until_release = 0;
+            disp_presenter_sync(&pres);
             enter_sleep_screen(&g, &disp, &nv, &st, &screen_on, now);
+            disp_presenter_reset_epoch(&pres);
+            invalidate_motion_caches();
             dirty = 0;
         }
 
         int busy_anim = 0;
         if (screen_on) {
-            int in_sheet_motion = !is_voice_call_active(&st) &&
-                                  ((nv.in_cover && (nv.cover_anim != 0 || t_active)) ||
-                                   (nv.shade_anim != 0));
-            if (!in_sheet_motion) {
-                if (sync_external_sms_state(&nv)) dirty = 1;
-                if (state_poll(&st, now)) dirty = 1;
+            int in_ui_interaction = !is_voice_call_active(&st) &&
+                                    (t_active ||
+                                     (nv.in_cover && nv.cover_anim != 0) ||
+                                     (nv.shade_anim != 0) ||
+                                     (nv.page_anim != 0) ||
+                                     fabsf(nv.scroll_vel) > 1.0f ||
+                                     fabsf(nv.shade_scroll_vel) > 1.0f ||
+                                     (last_touch_act_ms != 0 && (now - last_touch_act_ms) < 220u));
+            if (!in_ui_interaction) {
+                if (sync_external_sms_state(&nv)) { invalidate_motion_caches(); dirty = 1; }
+                if (state_poll(&st, now)) { invalidate_motion_caches(); dirty = 1; }
                 {
                     char cur_vm_id[48] = "";
                     char cur_mc_key[NOTIF_KEY_CAP] = "";
@@ -10293,6 +10805,7 @@ int main(int argc, char **argv)
                     nv.cover_y += step * fscale;
                     if (nv.cover_y <= -(float)(GFX_H - 12)) {
                         finish_cover_unlock(&nv, &st, now);
+                        invalidate_motion_caches();
                     }
                 } else {
                     float step = (0.0f - nv.cover_y) * 0.42f;
@@ -10301,6 +10814,7 @@ int main(int argc, char **argv)
                     if (nv.cover_y >= -2.0f) {
                         nv.cover_y = 0.0f;
                         nv.cover_anim = 0;
+                        invalidate_motion_caches();
                     }
                 }
                 dirty = 1;
@@ -10317,6 +10831,7 @@ int main(int argc, char **argv)
                         nv.shade_y = 0.0f;
                         nv.in_shade = 1;
                         nv.shade_anim = 0;
+                        invalidate_motion_caches();
                     }
                 } else {
                     float prog = -nv.shade_y / (float)GFX_H;
@@ -10324,9 +10839,73 @@ int main(int argc, char **argv)
                     nv.shade_y -= (68.0f + prog * 34.0f) * fscale;
                     if (nv.shade_y <= -(float)(GFX_H - 8)) {
                         reset_shade_state(&nv);
+                        invalidate_motion_caches();
                     }
                 }
                 dirty = 1;
+            }
+
+            /* Exponential settle animation for horizontal page swipes (~120ms) */
+            if (nv.page_anim != 0) {
+                float fscale = (float)dt_anim / 16.0f;
+                float diff = (float)nv.page_anim_target - nv.page_anim_dx;
+                float step = diff * 0.36f * fscale;
+                float min_step = 14.0f * fscale;
+                if (fabsf(step) < min_step)
+                    step = (diff > 0.0f) ? min_step : -min_step;
+                if (fabsf(diff) <= fabsf(step) + 1.0f) {
+                    nv.page = nv.page_anim_next;
+                    nv.page_anim = 0;
+                    nv.page_anim_dx = 0.0f;
+                    invalidate_motion_caches();
+                } else {
+                    nv.page_anim_dx += step;
+                }
+                dirty = 1;
+            }
+
+            /* Inertial momentum scrolling for subpages */
+            if (!t_active && nv.subpage != SUB_NONE && fabsf(nv.scroll_vel) > 1.0f) {
+                float dt_s = (float)dt_anim * 0.001f;
+                nv.scroll_f += nv.scroll_vel * dt_s;
+                if (nv.scroll_f < 0.0f) {
+                    nv.scroll_f = 0.0f;
+                    nv.scroll_vel = 0.0f;
+                } else if (nv.scroll_f > (float)nv.max_scroll_y) {
+                    nv.scroll_f = (float)nv.max_scroll_y;
+                    nv.scroll_vel = 0.0f;
+                } else {
+                    nv.scroll_vel *= expf(-dt_s * 7.5f);
+                    if (fabsf(nv.scroll_vel) < 28.0f)
+                        nv.scroll_vel = 0.0f;
+                }
+                int ns = (int)(nv.scroll_f + 0.5f);
+                if (ns != nv.scroll_y) {
+                    nv.scroll_y = ns;
+                    dirty = 1;
+                }
+            }
+
+            /* Inertial momentum scrolling for notification shade */
+            if (!t_active && nv.in_shade && fabsf(nv.shade_scroll_vel) > 1.0f) {
+                float dt_s = (float)dt_anim * 0.001f;
+                nv.shade_scroll_f += nv.shade_scroll_vel * dt_s;
+                if (nv.shade_scroll_f < 0.0f) {
+                    nv.shade_scroll_f = 0.0f;
+                    nv.shade_scroll_vel = 0.0f;
+                } else if (nv.shade_scroll_f > (float)nv.shade_max_scroll) {
+                    nv.shade_scroll_f = (float)nv.shade_max_scroll;
+                    nv.shade_scroll_vel = 0.0f;
+                } else {
+                    nv.shade_scroll_vel *= expf(-dt_s * 7.5f);
+                    if (fabsf(nv.shade_scroll_vel) < 28.0f)
+                        nv.shade_scroll_vel = 0.0f;
+                }
+                int ns = (int)(nv.shade_scroll_f + 0.5f);
+                if (ns != nv.shade_scroll_y) {
+                    nv.shade_scroll_y = ns;
+                    dirty = 1;
+                }
             }
 
             int call_ui_live = is_voice_call_active(&st);
@@ -10338,28 +10917,36 @@ int main(int argc, char **argv)
 
             int eff_timeout_sec = (st.timeout_sec > 0) ? st.timeout_sec : (passive_wake ? 30 : 0);
             if (eff_timeout_sec > 0 && !t_active && !st.st_running && !busy_anim && !call_ui_live &&
-                nv.cover_anim == 0 && nv.shade_anim == 0 &&
+                nv.cover_anim == 0 && nv.shade_anim == 0 && nv.page_anim == 0 &&
+                fabsf(nv.scroll_vel) < 1.0f && fabsf(nv.shade_scroll_vel) < 1.0f &&
                 (now - last_input_ms) >= (uint32_t)eff_timeout_sec * 1000u) {
                 t_active = 0;
                 drag_mode = 0;
+                nv.press_vis = 0;
+                nv.edge_back_dx = 0;
                 passive_wake = 0;
                 sleep_was_pressed = 0;
                 last_sleep_down_ms = 0;
                 swallow_until_release = 0;
+                disp_presenter_sync(&pres);
                 enter_sleep_screen(&g, &disp, &nv, &st, &screen_on, now);
+                disp_presenter_reset_epoch(&pres);
+                invalidate_motion_caches();
                 dirty = 0;
             }
         }
 
         if (screen_on && dirty && !nv.sleep_req) {
             int dx = 0;
-            if (t_active && drag_mode == 1) {
-                dx = cur_x - down_x;
+            if (nv.page_anim != 0 && nv.subpage == SUB_NONE) {
+                dx = (int)nv.page_anim_dx;
+            } else if (t_active && drag_mode == 1 && nv.subpage == SUB_NONE) {
+                dx = cur_x - drag_anchor_x;
             } else if (t_active && drag_mode == 4 && nv.in_cover) {
-                dx = cur_x - down_x;
+                dx = cur_x - drag_anchor_x;
             }
             render_frame(&g, &nv, &st, dx, now);
-            gfx_present(&g, &disp);
+            disp_presenter_submit(&pres, &g);
             dirty = 0;
         }
 
@@ -10372,16 +10959,20 @@ int main(int argc, char **argv)
         if (uev_fd >= 0)         { idx_uev = nfds; pfds[nfds].fd = uev_fd;         pfds[nfds].events = POLLIN; nfds++; }
         if (screen_on && pm_genl_fd >= 0) { idx_pmg = nfds; pfds[nfds].fd = pm_genl_fd; pfds[nfds].events = POLLIN; nfds++; }
 
-        int anim_60fps = t_active || (nv.in_cover && nv.cover_anim != 0) || (nv.shade_anim != 0);
+        int anim_60fps = (nv.in_cover && nv.cover_anim != 0) || (nv.shade_anim != 0) ||
+                         (nv.page_anim != 0) || fabsf(nv.scroll_vel) > 1.0f ||
+                         fabsf(nv.shade_scroll_vel) > 1.0f;
+        int touch_pending = (has_touch && screen_on && touch_input_has_pending(&touch));
         uint32_t render_elapsed = mono_ms() - now;
         int anim_wait = (render_elapsed >= 15) ? 1 : (int)(16 - render_elapsed);
         /* Pure event-driven blocking (-1 = 0 wakeups/hour!) when screen is off:
          * wakes solely on Power Key, DT2W touch, SIGUSR1, QRTR WMS SMS, or kernel USB uevent! */
         int timeout_ms = !screen_on ? -1 :
+                         (touch_pending ? 0 :
                          (nv.sleep_req ? 1 :
                          (anim_60fps ? anim_wait :
                          ((has_key && pkey.pressed) || busy_anim ? 33 :
-                         (st.st_running ? 200 : 1000))));
+                         (st.st_running ? 200 : 1000)))));
         int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
         now = mono_ms();
 
@@ -10391,8 +10982,11 @@ int main(int argc, char **argv)
         }
         if (g_deepsleep_sig) {
             g_deepsleep_sig = 0;
-            if (!screen_on)
+            if (!screen_on) {
+                disp_presenter_sync(&pres);
                 enter_deep_sleep_hw(&disp, st.dt2w);
+                disp_presenter_reset_epoch(&pres);
+            }
         }
 #ifdef __linux__
         zte_pm_genl_drain(pm_genl_fd);
@@ -10426,7 +11020,10 @@ int main(int argc, char **argv)
                         swallow_until_release = touch.pressed ? 1 : 0;
                         touch_input_clear_taps(&touch);
                     }
+                    disp_presenter_sync(&pres);
                     wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 1, 1);
+                    disp_presenter_reset_epoch(&pres);
+                    invalidate_motion_caches();
                     dirty = 1;
                 } else if (kev == KEY_EV_SHORT) {
                     if (!screen_on) {
@@ -10434,7 +11031,10 @@ int main(int argc, char **argv)
                             swallow_until_release = touch.pressed ? 1 : 0;
                             touch_input_clear_taps(&touch);
                         }
+                        disp_presenter_sync(&pres);
                         wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0, 1);
+                        disp_presenter_reset_epoch(&pres);
+                        invalidate_motion_caches();
                         dirty = 1;
                     } else if (nv.pwr_sheet || nv.qr_modal || nv.apn_kb_open) {
                         nv.pwr_sheet = 0; nv.qr_modal = 0; nv.apn_kb_open = 0; dirty = 1;
@@ -10443,14 +11043,17 @@ int main(int argc, char **argv)
                         drag_mode = 0;
                         sleep_was_pressed = 0;
                         last_sleep_down_ms = 0;
+                        disp_presenter_sync(&pres);
                         enter_sleep_screen(&g, &disp, &nv, &st, &screen_on, now);
+                        disp_presenter_reset_epoch(&pres);
+                        invalidate_motion_caches();
                         dirty = 0;
                     }
                 }
             }
         }
 
-        if (pr > 0 && idx_t >= 0 && (pfds[idx_t].revents & POLLIN)) {
+        if (idx_t >= 0 && (touch_pending || (pr > 0 && (pfds[idx_t].revents & POLLIN)))) {
             int tx = 0, ty = 0, pressed = 0;
             touch_input_read(&touch, &tx, &ty, &pressed);
 
@@ -10470,7 +11073,10 @@ int main(int argc, char **argv)
                         passive_wake = 0;
                         swallow_until_release = pressed ? 1 : 0;
                         touch_input_clear_taps(&touch);
+                        disp_presenter_sync(&pres);
                         wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0, 1);
+                        disp_presenter_reset_epoch(&pres);
+                        invalidate_motion_caches();
                         dirty = 0;
                     }
                     continue;
@@ -10495,7 +11101,10 @@ int main(int argc, char **argv)
                         passive_wake = 0;
                         swallow_until_release = pressed ? 1 : 0;
                         touch_input_clear_taps(&touch);
+                        disp_presenter_sync(&pres);
                         wake_screen_now(&g, &disp, &nv, &st, &screen_on, &last_input_ms, now, 0, 1);
+                        disp_presenter_reset_epoch(&pres);
+                        invalidate_motion_caches();
                         dirty = 0;
                         continue;
                     }
@@ -10520,18 +11129,33 @@ int main(int argc, char **argv)
             int can_pull_shade = (!modal_top && !nv.in_cover && !nv.locked && !nv.pin_edit);
 
             last_input_ms = now;
+            last_touch_act_ms = now ? now : 1u;
             passive_wake = 0;
             if (pressed && !t_active) {
                 t_active = 1;
                 drag_mode = 0;
-                down_x = cur_x = tx;
-                down_y = cur_y = ty;
+                down_x = cur_x = drag_anchor_x = tx;
+                down_y = cur_y = drag_anchor_y = ty;
                 down_ms = now;
+                nv.scroll_vel = 0.0f;
+                nv.shade_scroll_vel = 0.0f;
+                nv.scroll_f = (float)nv.scroll_y;
+                nv.shade_scroll_f = (float)nv.shade_scroll_y;
+                nv.edge_back_dx = 0;
+                if (nv.page_anim != 0) {
+                    if (nv.page_anim_next != nv.page) {
+                        nv.page = nv.page_anim_next;
+                        invalidate_motion_caches();
+                    }
+                    nv.page_anim = 0;
+                    nv.page_anim_dx = 0.0f;
+                }
                 start_scroll = nv.in_shade ? nv.shade_scroll_y :
                                ((!nv.in_cover && nv.subpage == SUB_NONE && nv.page == 0 && ty >= 364 && ty <= 458)
                                 ? nv.net_traf_scroll_x : nv.scroll_y);
                 nv.shade_swipe_idx = -1;
                 nv.shade_notif_dx = 0;
+                nv.press_vis = 0;
                 if (!modal_top && nv.in_cover && nv.cover_anim != 0)
                     nv.cover_anim = 0;
                 if (!modal_top && nv.in_shade && nv.shade_anim == 0 &&
@@ -10542,6 +11166,21 @@ int main(int argc, char **argv)
                         st.brightness = nb;
                         backlight_set(st.brightness);
                         dirty = 1;
+                    }
+                } else {
+                    for (int hi = g.hit_count - 1; hi >= 0; hi--) {
+                        const gfx_hit_t *ht = &g.hits[hi];
+                        if (tx >= ht->x && tx < ht->x + ht->w && ty >= ht->y && ty < ht->y + ht->h) {
+                            if (ht->w <= 304 && ht->h <= 160) {
+                                nv.press_vis = 1;
+                                nv.press_x = ht->x;
+                                nv.press_y = ht->y;
+                                nv.press_w = ht->w;
+                                nv.press_h = ht->h;
+                                dirty = 1;
+                            }
+                            break;
+                        }
                     }
                 }
             } else if (pressed && t_active) {
@@ -10560,7 +11199,8 @@ int main(int argc, char **argv)
                     continue;
                 }
 
-                if (drag_mode == 0 && (abs(dx) > 10 || abs(dy) > 10)) {
+                if (drag_mode == 0 && (abs(dx) > 6 || abs(dy) > 6)) {
+                    nv.press_vis = 0;
                     if (nv.qr_modal || nv.pwr_sheet || nv.locked || nv.pin_edit || is_voice_call_active(&st)) {
                         drag_mode = 3;
                     } else if (nv.in_cover) {
@@ -10571,11 +11211,11 @@ int main(int argc, char **argv)
                             int rel_y = down_y - 184 + nv.shade_scroll_y;
                             int r_idx = (rel_y >= 0 && (rel_y % 82) <= 78) ? (rel_y / 82) : -1;
                             nv.shade_swipe_idx = (r_idx >= 0 && r_idx < nv.cover_notif_cnt) ? r_idx : -1;
-                        } else if (down_y >= 444 && dy < -8) {
+                        } else if (down_y >= 444 && dy < -6) {
                             drag_mode = 8;
                         } else if ((down_y < 182 || nv.shade_max_scroll == 0 ||
                                     (start_scroll >= nv.shade_max_scroll && dy < 0)) &&
-                                   dy < -12 && abs(dy) >= abs(dx)) {
+                                   dy < -8 && abs(dy) >= abs(dx)) {
                             drag_mode = 8;
                         } else if (down_y >= 182 && down_y < 444 && nv.shade_max_scroll > 0) {
                             drag_mode = 9;
@@ -10584,7 +11224,7 @@ int main(int argc, char **argv)
                         }
                     } else if (can_pull_shade &&
                                (down_y <= 38 || (nv.subpage == SUB_NONE && down_y <= 56)) &&
-                               dy > 10 && dy > abs(dx)) {
+                               dy > 6 && dy > abs(dx)) {
                         drag_mode = 6;
                         nv.shade_anim = 0;
                     } else if (nv.subpage != SUB_NONE) {
@@ -10594,22 +11234,35 @@ int main(int argc, char **argv)
                     } else {
                         drag_mode = (abs(dx) >= abs(dy)) ? 1 : 3;
                     }
+                    drag_anchor_x = cur_x;
+                    drag_anchor_y = cur_y;
+                    dirty = 1;
                 }
 
-                if ((drag_mode == 1 && nv.subpage == SUB_NONE) || (drag_mode == 4 && nv.in_cover)) {
+                int adx = cur_x - drag_anchor_x;
+                int ady = cur_y - drag_anchor_y;
+
+                if (drag_mode == 1 && nv.subpage != SUB_NONE) {
+                    int edx = adx < 0 ? 0 : (adx > 90 ? 90 : adx);
+                    if (edx != nv.edge_back_dx) { nv.edge_back_dx = edx; dirty = 1; }
+                } else if ((drag_mode == 1 && nv.subpage == SUB_NONE) || (drag_mode == 4 && nv.in_cover)) {
                     dirty = 1;
                 } else if (drag_mode == 2 && nv.in_cover) {
-                    float ny = (dy < 0) ? (float)dy : 0.0f;
+                    float ny = (ady < 0) ? (float)ady : 0.0f;
                     if (ny < -(float)GFX_H) ny = -(float)GFX_H;
                     if (fabsf(ny - nv.cover_y) > 0.5f) {
                         nv.cover_y = ny;
                         dirty = 1;
                     }
                 } else if (drag_mode == 2 && nv.subpage != SUB_NONE) {
-                    int ns = start_scroll - dy;
+                    int ns = start_scroll - ady;
                     if (ns < 0) ns = 0;
                     if (ns > nv.max_scroll_y) ns = nv.max_scroll_y;
-                    if (ns != nv.scroll_y) { nv.scroll_y = ns; dirty = 1; }
+                    if (ns != nv.scroll_y) {
+                        nv.scroll_y = ns;
+                        nv.scroll_f = (float)ns;
+                        dirty = 1;
+                    }
                 } else if (drag_mode == 6) {
                     float ny = (float)(cur_y - GFX_H);
                     if (ny < -(float)(GFX_H - 24)) ny = -(float)(GFX_H - 24);
@@ -10619,14 +11272,13 @@ int main(int argc, char **argv)
                         dirty = 1;
                     }
                 } else if (drag_mode == 7 && nv.in_shade) {
-                    /* Swipe LEFT (< 0) tracks deletion; Swipe RIGHT (>= 0) is strictly 0px no-op */
-                    int ndx = (dx < 0 && nv.shade_swipe_idx >= 0) ? dx : 0;
+                    int ndx = (adx < 0 && nv.shade_swipe_idx >= 0) ? adx : 0;
                     if (ndx != nv.shade_notif_dx) {
                         nv.shade_notif_dx = ndx;
                         dirty = 1;
                     }
                 } else if (drag_mode == 8 && nv.in_shade) {
-                    float ny = (down_y >= 444) ? (float)(cur_y - GFX_H) : (float)dy;
+                    float ny = (down_y >= 444) ? (float)(cur_y - GFX_H) : (float)ady;
                     if (ny > 0.0f) ny = 0.0f;
                     if (ny < -(float)GFX_H) ny = -(float)GFX_H;
                     if (fabsf(ny - nv.shade_y) > 0.5f) {
@@ -10634,12 +11286,16 @@ int main(int argc, char **argv)
                         dirty = 1;
                     }
                 } else if (drag_mode == 9 && nv.in_shade) {
-                    int ns = start_scroll - dy;
+                    int ns = start_scroll - ady;
                     if (ns < 0) ns = 0;
                     if (ns > nv.shade_max_scroll) ns = nv.shade_max_scroll;
-                    if (ns != nv.shade_scroll_y) { nv.shade_scroll_y = ns; dirty = 1; }
+                    if (ns != nv.shade_scroll_y) {
+                        nv.shade_scroll_y = ns;
+                        nv.shade_scroll_f = (float)ns;
+                        dirty = 1;
+                    }
                 } else if (drag_mode == 10 && nv.subpage == SUB_NONE && nv.page == 0) {
-                    int ns = start_scroll - dx;
+                    int ns = start_scroll - adx;
                     if (ns < 0) ns = 0;
                     if (ns > NET_TRAF_MAX_SCROLL) ns = NET_TRAF_MAX_SCROLL;
                     if (ns != nv.net_traf_scroll_x) { nv.net_traf_scroll_x = ns; dirty = 1; }
@@ -10647,8 +11303,13 @@ int main(int argc, char **argv)
             } else if (!pressed && t_active) {
                 int dx = cur_x - down_x;
                 int dy = cur_y - down_y;
+                int adx = cur_x - drag_anchor_x;
+                float vx = 0.0f, vy = 0.0f;
+                touch_input_velocity(&touch, &vx, &vy);
                 uint32_t dt = now - down_ms;
                 t_active = 0;
+                nv.press_vis = 0;
+                nv.edge_back_dx = 0;
                 touch_input_clear_taps(&touch);
 
                 if (modal_top) {
@@ -10709,12 +11370,25 @@ int main(int argc, char **argv)
                     int fast_up = (dt < 260 && dy < -22);
                     nv.shade_anim = (dy < -52 || fast_up) ? -1 : 1;
                 } else if (drag_mode == 9 && nv.in_shade) {
-                    /* Vertical scroll completed */
+                    if (fabsf(vy) > 120.0f) {
+                        float sv = -vy;
+                        if (sv > 1800.0f) sv = 1800.0f;
+                        if (sv < -1800.0f) sv = -1800.0f;
+                        nv.shade_scroll_vel = sv;
+                    }
+                } else if (drag_mode == 2 && nv.subpage != SUB_NONE) {
+                    if (fabsf(vy) > 120.0f) {
+                        float sv = -vy;
+                        if (sv > 1800.0f) sv = 1800.0f;
+                        if (sv < -1800.0f) sv = -1800.0f;
+                        nv.scroll_vel = sv;
+                    }
                 } else if (drag_mode == 10 && nv.subpage == SUB_NONE && nv.page == 0) {
                     if (abs(dx) < 16 && abs(dy) < 16 && dt < 280) {
                         int prm = 0;
-                        int act = gfx_hit_test(&g, cur_x, cur_y, &prm);
-                        if (act != ACT_NONE) handle_action(act, prm, cur_x, &nv, &st, &screen_on, now);
+                        int act = gfx_hit_test(&g, down_x, down_y, &prm);
+                        if (act == ACT_NONE) act = gfx_hit_test(&g, cur_x, cur_y, &prm);
+                        if (act != ACT_NONE) handle_action(act, prm, down_x, &nv, &st, &screen_on, now);
                     } else if (dt < 240 && abs(dx) > 22) {
                         int ns = nv.net_traf_scroll_x - dx;
                         if (ns < 0) ns = 0;
@@ -10724,31 +11398,50 @@ int main(int argc, char **argv)
                 } else if (nv.in_cover && drag_mode == 4) {
                     handle_cover_notif_swipe(&nv, &st, dx, now);
                 } else if (nv.in_cover && drag_mode == 2) {
-                    int fast_up = (dt < 260 && dy < -24);
+                    int fast_up = (vy < -280.0f && dy < -16) || (dt < 260 && dy < -24);
                     if (dy < -58 || fast_up) {
                         nv.has_cover_target = 0;
                         nv.cover_anim = 1;
                     } else if (nv.cover_y < 0.0f) {
                         nv.cover_anim = -1;
                     }
-                } else if (drag_mode == 1 && nv.subpage != SUB_NONE && dx > 55) {
-                    handle_action(ACT_BACK_MAIN, 0, cur_x, &nv, &st, &screen_on, now);
+                } else if (drag_mode == 1 && nv.subpage != SUB_NONE) {
+                    if (adx > 52 || (vx > 260.0f && adx > 22))
+                        handle_action(ACT_BACK_MAIN, 0, cur_x, &nv, &st, &screen_on, now);
                 } else if (drag_mode == 1 && nv.subpage == SUB_NONE) {
-                    int fast = (dt < 260 && abs(dx) > 26);
-                    if (dx < -58 || (fast && dx < 0))
-                        nv.page = (nv.page + 1) % NUM_PAGES;
-                    else if (dx > 58 || (fast && dx > 0))
-                        nv.page = (nv.page + NUM_PAGES - 1) % NUM_PAGES;
+                    nv.page_anim_dx = (float)adx;
+                    if (adx < -54 || (vx < -240.0f && adx < -14)) {
+                        nv.page_anim_target = -GFX_W;
+                        nv.page_anim_next = (nv.page + 1) % NUM_PAGES;
+                        nv.page_anim = 1;
+                    } else if (adx > 54 || (vx > 240.0f && adx > 14)) {
+                        nv.page_anim_target = GFX_W;
+                        nv.page_anim_next = (nv.page + NUM_PAGES - 1) % NUM_PAGES;
+                        nv.page_anim = 1;
+                    } else if (adx != 0) {
+                        nv.page_anim_target = 0;
+                        nv.page_anim_next = nv.page;
+                        nv.page_anim = 1;
+                    }
                 } else if (abs(dx) < 20 && abs(dy) < 20) {
                     if (nv.in_cover && nv.cover_y < -6.0f) {
                         nv.cover_anim = -1;
                     } else {
-                        int prm = 0;
-                        int hit_x = (nv.in_cover || nv.in_shade) ? down_x : cur_x;
-                        int hit_y = (nv.in_cover || nv.in_shade) ? down_y : cur_y;
-                        int act = gfx_hit_test(&g, hit_x, hit_y, &prm);
+                        int prm = 0, prm_dn = 0;
+                        int hit_x = down_x;
+                        int act_dn = gfx_hit_test(&g, down_x, down_y, &prm_dn);
+                        int act_up = gfx_hit_test(&g, cur_x, cur_y, &prm);
+                        int act = ACT_NONE;
+                        if (act_dn != ACT_NONE && (act_dn == act_up || act_up == ACT_NONE || (abs(dx) < 18 && abs(dy) < 18))) {
+                            act = act_dn;
+                            prm = prm_dn;
+                        } else if (act_up != ACT_NONE) {
+                            act = act_up;
+                            hit_x = cur_x;
+                        }
                         if (act != ACT_NONE) {
                             handle_action(act, prm, hit_x, &nv, &st, &screen_on, now);
+                            invalidate_motion_caches();
                             if (!screen_on) {
                                 sleep_was_pressed = 0;
                                 last_sleep_down_ms = 0;
@@ -10768,6 +11461,7 @@ int main(int argc, char **argv)
                     int act = gfx_hit_test(&g, qx, qy, &prm);
                     if (act != ACT_NONE) {
                         handle_action(act, prm, qx, &nv, &st, &screen_on, now);
+                        invalidate_motion_caches();
                         if (!screen_on) {
                             sleep_was_pressed = 0;
                             last_sleep_down_ms = 0;
@@ -10862,6 +11556,7 @@ int main(int argc, char **argv)
     if (wms_fd >= 0) close(wms_fd);
     if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);
     if (g_wake_pipe[1] >= 0) close(g_wake_pipe[1]);
+    disp_presenter_stop(&pres);
     drm_disp_close(&disp);
     if (has_touch) touch_input_close(&touch);
     if (has_key)   key_input_close(&pkey);

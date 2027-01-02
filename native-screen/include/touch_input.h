@@ -10,7 +10,18 @@
 #ifndef U60PRO_TOUCH_INPUT_H
 #define U60PRO_TOUCH_INPUT_H
 
+#include <stdint.h>
+
 #define TOUCH_INPUT_QUEUE_LEN 16
+#define TOUCH_EV_BUF_LEN      64
+
+typedef struct {
+    unsigned long sec;      /* arm64: 8 bytes */
+    unsigned long usec;     /* arm64: 8 bytes */
+    uint16_t type;
+    uint16_t code;
+    int32_t  value;
+} touch_ev_compat_t;
 
 typedef struct {
     int fd;
@@ -35,6 +46,12 @@ typedef struct {
     int strokeq_x1[TOUCH_INPUT_QUEUE_LEN], strokeq_y1[TOUCH_INPUT_QUEUE_LEN];
     int strokeq_head, strokeq_tail;
     int swu_wake;         /* latched Sitronix hardware double-tap SWU wakeup key */
+    /* Batched evdev buffer & hardware-timestamped pointer velocity (px/s) */
+    touch_ev_compat_t ev_buf[TOUCH_EV_BUF_LEN];
+    int ev_pos, ev_len;
+    int64_t last_ev_us;
+    int last_vel_x_px, last_vel_y_px;
+    float vel_x, vel_y;
 } touch_input_t;
 
 /* Probe and open a touch device scaled to screen_w x screen_h. 0 on success. */
@@ -43,6 +60,12 @@ int  touch_input_init(touch_input_t *t, int screen_w, int screen_h);
 /* Drain pending events and return the latest pointer state.
  * x/y are in display pixels, pressed is 0/1. */
 void touch_input_read(touch_input_t *t, int *x, int *y, int *pressed);
+
+/* 1 if buffered evdev events remain after stopping at a release edge. */
+int  touch_input_has_pending(const touch_input_t *t);
+
+/* Smoothed pointer velocity (px/s) computed from kernel evdev timestamps. */
+void touch_input_velocity(const touch_input_t *t, float *vx, float *vy);
 
 /* Pop the oldest completed tap (press->release, small movement). Returns 1 and
  * fills x/y (press position) if one was queued, else 0. Drain in a loop to

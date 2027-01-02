@@ -20,6 +20,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #ifdef __APPLE__
 #define st_mtim st_mtimespec
@@ -110,14 +113,20 @@ static inline int clamp255(int v)
     return v < 0 ? 0 : (v > 255 ? 255 : v);
 }
 
+static inline uint32_t div255_round(uint32_t x)
+{
+    x += 128u;
+    return (x + (x >> 8)) >> 8;
+}
+
 static inline uint16_t col_to_565(gfx_col_t c)
 {
-    uint32_t r = ((c >> 16) & 0xff);
-    uint32_t g = ((c >> 8) & 0xff);
-    uint32_t b = (c & 0xff);
-    uint32_t r5 = (r * 31u + 127u) / 255u;
-    uint32_t g6 = (g * 63u + 127u) / 255u;
-    uint32_t b5 = (b * 31u + 127u) / 255u;
+    uint32_t r = (c >> 16) & 0xffu;
+    uint32_t g = (c >> 8) & 0xffu;
+    uint32_t b = c & 0xffu;
+    uint32_t r5 = div255_round(r * 31u);
+    uint32_t g6 = div255_round(g * 63u);
+    uint32_t b5 = div255_round(b * 31u);
     return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
 }
 
@@ -131,8 +140,10 @@ static inline uint16_t rgb_dither_565(int r, int g, int b, int x, int y)
     return col_to_565(RGB(r, g, b));
 }
 
-static uint8_t g_lin_sqrt[65536];
-static int     g_lin_ready = 0;
+static uint8_t  g_lin_sqrt[65536];
+static uint16_t g_r5_sq[32];
+static uint16_t g_g6_sq[64];
+static int      g_lin_ready = 0;
 
 static void init_linear_lut(void)
 {
@@ -140,6 +151,14 @@ static void init_linear_lut(void)
     for (int i = 0; i < 65536; i++) {
         int v = (int)(sqrtf((float)i) + 0.5f);
         g_lin_sqrt[i] = (uint8_t)(v > 255 ? 255 : v);
+    }
+    for (int i = 0; i < 32; i++) {
+        int v = (i << 3) | (i >> 2);
+        g_r5_sq[i] = (uint16_t)(v * v);
+    }
+    for (int i = 0; i < 64; i++) {
+        int v = (i << 2) | (i >> 4);
+        g_g6_sq[i] = (uint16_t)(v * v);
     }
     g_lin_ready = 1;
 }
@@ -153,20 +172,67 @@ static inline void blend_px(gfx_ctx_t *g, int x, int y, gfx_col_t col, int a)
         *dst = col_to_565(col);
         return;
     }
-    uint16_t bg = *dst;
-    int br = ((bg >> 11) & 0x1f) * 255 / 31;
-    int bgc = ((bg >> 5) & 0x3f) * 255 / 63;
-    int bb = (bg & 0x1f) * 255 / 31;
+    uint32_t bg = *dst;
+    uint32_t r5 = (bg >> 11) & 0x1fu;
+    uint32_t g6 = (bg >> 5) & 0x3fu;
+    uint32_t b5 = bg & 0x1fu;
+    uint32_t br  = (r5 << 3) | (r5 >> 2);
+    uint32_t bgc = (g6 << 2) | (g6 >> 4);
+    uint32_t bb  = (b5 << 3) | (b5 >> 2);
 
-    int sr = (col >> 16) & 0xff;
-    int sg = (col >> 8) & 0xff;
-    int sb = col & 0xff;
+    uint32_t sr = (col >> 16) & 0xffu;
+    uint32_t sg = (col >> 8) & 0xffu;
+    uint32_t sb = col & 0xffu;
 
-    int inv = 255 - a;
-    int r  = (sr * a + br * inv + 127) / 255;
-    int gc = (sg * a + bgc * inv + 127) / 255;
-    int b  = (sb * a + bb * inv + 127) / 255;
+    uint32_t ua = (uint32_t)a;
+    uint32_t inv = 255u - ua;
+    uint32_t r  = div255_round(sr * ua + br * inv);
+    uint32_t gc = div255_round(sg * ua + bgc * inv);
+    uint32_t b  = div255_round(sb * ua + bb * inv);
     *dst = col_to_565(RGB(r, gc, b));
+}
+
+static inline void fill_span_blend(uint16_t *dst, int count, gfx_col_t col, int alpha)
+{
+    if (count <= 0 || alpha <= 0) return;
+    if (alpha >= 254) {
+        uint16_t c565 = col_to_565(col);
+        uint64_t pack = (uint64_t)c565;
+        pack |= (pack << 16);
+        pack |= (pack << 32);
+        int i = 0;
+        while (i < count && (((uintptr_t)(dst + i)) & 7u)) {
+            dst[i++] = c565;
+        }
+        while (i + 4 <= count) {
+            *(uint64_t *)(dst + i) = pack;
+            i += 4;
+        }
+        while (i < count) {
+            dst[i++] = c565;
+        }
+        return;
+    }
+    uint32_t ua = (uint32_t)alpha;
+    uint32_t inv = 255u - ua;
+    uint32_t sr_a = ((col >> 16) & 0xffu) * ua;
+    uint32_t sg_a = ((col >> 8) & 0xffu) * ua;
+    uint32_t sb_a = (col & 0xffu) * ua;
+    for (int i = 0; i < count; i++) {
+        uint32_t bg = dst[i];
+        uint32_t r5 = (bg >> 11) & 0x1fu;
+        uint32_t g6 = (bg >> 5) & 0x3fu;
+        uint32_t b5 = bg & 0x1fu;
+        uint32_t br  = (r5 << 3) | (r5 >> 2);
+        uint32_t bgc = (g6 << 2) | (g6 >> 4);
+        uint32_t bb  = (b5 << 3) | (b5 >> 2);
+        uint32_t r  = div255_round(sr_a + br * inv);
+        uint32_t gc = div255_round(sg_a + bgc * inv);
+        uint32_t b  = div255_round(sb_a + bb * inv);
+        dst[i] = (uint16_t)((div255_round(r * 31u) << 11) |
+                            (div255_round(gc * 63u) << 5) |
+                            div255_round(b * 31u));
+    }
 }
 
 /* True Gamma-2.0 linear-light glyph pixel blender tuned for Sitronix ST77926 RGB565 */
@@ -179,22 +245,23 @@ static inline void blend_glyph_px(gfx_ctx_t *g, int x, int y, gfx_col_t col, int
         *dst = col_to_565(col);
         return;
     }
-    uint16_t bg = *dst;
-    int br  = ((bg >> 11) & 0x1f) * 255 / 31;
-    int bgc = ((bg >> 5) & 0x3f) * 255 / 63;
-    int bb  = (bg & 0x1f) * 255 / 31;
+    uint32_t bg = *dst;
+    uint32_t br2 = g_r5_sq[(bg >> 11) & 0x1fu];
+    uint32_t bg2 = g_g6_sq[(bg >> 5) & 0x3fu];
+    uint32_t bb2 = g_r5_sq[bg & 0x1fu];
 
-    int sr = (col >> 16) & 0xff;
-    int sg = (col >> 8) & 0xff;
-    int sb = col & 0xff;
+    uint32_t sr = (col >> 16) & 0xffu;
+    uint32_t sg = (col >> 8) & 0xffu;
+    uint32_t sb = col & 0xffu;
 
-    int inv = 255 - a;
-    int lr = (sr * sr * a + br * br * inv + 127) / 255;
-    int lg = (sg * sg * a + bgc * bgc * inv + 127) / 255;
-    int lb = (sb * sb * a + bb * bb * inv + 127) / 255;
-    if (lr > 65535) lr = 65535;
-    if (lg > 65535) lg = 65535;
-    if (lb > 65535) lb = 65535;
+    uint32_t ua = (uint32_t)a;
+    uint32_t inv = 255u - ua;
+    uint32_t lr = div255_round(sr * sr * ua + br2 * inv);
+    uint32_t lg = div255_round(sg * sg * ua + bg2 * inv);
+    uint32_t lb = div255_round(sb * sb * ua + bb2 * inv);
+    if (lr > 65535u) lr = 65535u;
+    if (lg > 65535u) lg = 65535u;
+    if (lb > 65535u) lb = 65535u;
 
     *dst = col_to_565(RGB(g_lin_sqrt[lr], g_lin_sqrt[lg], g_lin_sqrt[lb]));
 }
@@ -202,6 +269,9 @@ static inline void blend_glyph_px(gfx_ctx_t *g, int x, int y, gfx_col_t col, int
 /* ---- Pre-rendered Procedural Wallpaper & Frosted Blur Cache ---- */
 static uint32_t g_wp_sharp[GFX_W * GFX_H];
 static uint32_t g_wp_blur[GFX_W * GFX_H];
+static uint16_t g_wp_sharp_565[GFX_W * GFX_H];
+static uint16_t g_wp_glass_565[GFX_W * GFX_H];
+static uint16_t g_wp_glass_act_565[GFX_W * GFX_H];
 static int      g_wp_built_theme = -1;
 
 static uint32_t hash_u32(uint32_t x)
@@ -866,20 +936,62 @@ static void ensure_wallpaper(int theme_idx)
             memcpy(g_wp_blur, g_wp_sharp, sizeof(g_wp_blur));
         }
     }
+
+    /* Pre-bake dithered RGB565 wallpaper and frosted-glass caches (normal + active_blue) */
+    const gfx_theme_t *th = gfx_get_theme(theme_idx);
+    int tr0 = (th->card_bg >> 16) & 0xff;
+    int tg0 = (th->card_bg >> 8) & 0xff;
+    int tb0 = th->card_bg & 0xff;
+    int ta0 = th->card_alpha;
+    int inv0 = 255 - ta0;
+
+    int tr1 = tr0, tg1 = tg0, tb1 = tb0, ta1 = ta0;
+    if (theme_idx < BUILTIN_THEME_CNT && !th->is_light) {
+        tr1 = 20; tg1 = 36; tb1 = 70; ta1 = 172;
+    } else {
+        int ar = (th->accent >> 16) & 0xff;
+        int ag = (th->accent >> 8) & 0xff;
+        int ab = th->accent & 0xff;
+        if (!th->is_light) {
+            tr1 = (tr1 * 3 + ar) / 4;
+            tg1 = (tg1 * 3 + ag) / 4;
+            tb1 = (tb1 * 3 + ab) / 4;
+            ta1 = 176;
+        } else {
+            tr1 = (tr1 * 6 + ar) / 7;
+            tg1 = (tg1 * 6 + ag) / 7;
+            tb1 = (tb1 * 6 + ab) / 7;
+        }
+    }
+    int inv1 = 255 - ta1;
+
+    for (int y = 0; y < GFX_H; y++) {
+        int row = y * GFX_W;
+        for (int x = 0; x < GFX_W; x++) {
+            uint32_t sc = g_wp_sharp[row + x];
+            g_wp_sharp_565[row + x] = rgb_dither_565((sc >> 16) & 0xff, (sc >> 8) & 0xff, sc & 0xff, x, y);
+
+            uint32_t bc = g_wp_blur[row + x];
+            int br = (bc >> 16) & 0xff;
+            int bgc = (bc >> 8) & 0xff;
+            int bb = bc & 0xff;
+            g_wp_glass_565[row + x] = rgb_dither_565(
+                (tr0 * ta0 + br * inv0) >> 8,
+                (tg0 * ta0 + bgc * inv0) >> 8,
+                (tb0 * ta0 + bb * inv0) >> 8, x, y);
+            g_wp_glass_act_565[row + x] = rgb_dither_565(
+                (tr1 * ta1 + br * inv1) >> 8,
+                (tg1 * ta1 + bgc * inv1) >> 8,
+                (tb1 * ta1 + bb * inv1) >> 8, x, y);
+        }
+    }
 }
 
 void gfx_draw_wallpaper(gfx_ctx_t *g, int theme_idx)
 {
     ensure_wallpaper(theme_idx);
     g->active_theme = g_wp_built_theme;
-    for (int y = 0; y < GFX_H; y++) {
-        const uint32_t *src = &g_wp_sharp[y * GFX_W];
-        uint16_t *dst = &g->buf[y * GFX_W];
-        for (int x = 0; x < GFX_W; x++) {
-            uint32_t c = src[x];
-            dst[x] = rgb_dither_565((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff, x, y);
-        }
-    }
+    memcpy(g->buf, g_wp_sharp_565, sizeof(g->buf));
 }
 
 void gfx_draw_mini_wallpaper(gfx_ctx_t *g, int x, int y, int w, int h, int rad, int theme_idx)
@@ -898,11 +1010,7 @@ void gfx_draw_mini_wallpaper(gfx_ctx_t *g, int x, int y, int w, int h, int rad, 
             int sy = py - oy;
             const uint32_t *src = &g_wp_sharp[sy * GFX_W];
             if (py >= flat_top && py <= flat_bot && g->clip_x0 <= 0 && g->clip_x1 >= GFX_W) {
-                uint16_t *dst = &g->buf[py * GFX_W];
-                for (int px = 0; px < GFX_W; px++) {
-                    uint32_t c = src[px];
-                    dst[px] = rgb_dither_565((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff, px, py);
-                }
+                memcpy(&g->buf[py * GFX_W], &g_wp_sharp_565[sy * GFX_W], (size_t)GFX_W * sizeof(uint16_t));
                 continue;
             }
             for (int px = g->clip_x0; px < g->clip_x1; px++) {
@@ -1587,16 +1695,17 @@ void gfx_clear_gradient(gfx_ctx_t *g, gfx_col_t top_c, gfx_col_t bot_c)
 
 void gfx_fill_rect(gfx_ctx_t *g, int x, int y, int w, int h, gfx_col_t col, int alpha)
 {
+    if (w <= 0 || h <= 0 || alpha <= 0) return;
     int x0 = x + g->ox, y0 = y + g->oy;
     int x1 = x0 + w, y1 = y0 + h;
     if (x0 < g->clip_x0) x0 = g->clip_x0;
     if (y0 < g->clip_y0) y0 = g->clip_y0;
     if (x1 > g->clip_x1) x1 = g->clip_x1;
     if (y1 > g->clip_y1) y1 = g->clip_y1;
+    int span = x1 - x0;
+    if (span <= 0) return;
     for (int py = y0; py < y1; py++) {
-        for (int px = x0; px < x1; px++) {
-            blend_px(g, px, py, col, alpha);
-        }
+        fill_span_blend(&g->buf[py * GFX_W + x0], span, col, alpha);
     }
 }
 
@@ -1604,6 +1713,7 @@ void gfx_round_rect(gfx_ctx_t *g, int x, int y, int w, int h, int rad,
                     gfx_col_t fill_col, int fill_a, gfx_col_t brd_col, int brd_a)
 {
     if (w <= 0 || h <= 0) return;
+    if (fill_a <= 0 && brd_a <= 0) return;
     int ox = x + g->ox, oy = y + g->oy;
     if (rad * 2 > w) rad = w / 2;
     if (rad * 2 > h) rad = h / 2;
@@ -1613,6 +1723,16 @@ void gfx_round_rect(gfx_ctx_t *g, int x, int y, int w, int h, int rad,
     int y0 = oy < g->clip_y0 ? g->clip_y0 : oy;
     int x1 = (ox + w) > g->clip_x1 ? g->clip_x1 : (ox + w);
     int y1 = (oy + h) > g->clip_y1 ? g->clip_y1 : (oy + h);
+    if (x1 <= x0 || y1 <= y0) return;
+
+    int flat_y0 = oy + rad;
+    int flat_y1 = oy + h - rad;
+    int left_end = ox + rad;
+    int right_start = ox + w - rad;
+    if (left_end < x0) left_end = x0;
+    if (left_end > x1) left_end = x1;
+    if (right_start < left_end) right_start = left_end;
+    if (right_start > x1) right_start = x1;
 
     float cx_l = (float)(ox + rad) - 0.5f;
     float cx_r = (float)(ox + w - rad) - 0.5f;
@@ -1621,35 +1741,67 @@ void gfx_round_rect(gfx_ctx_t *g, int x, int y, int w, int h, int rad,
     float fr = (float)rad;
 
     for (int py = y0; py < y1; py++) {
-        float dy = 0.0f;
-        if ((float)py < cy_t) dy = cy_t - (float)py;
-        else if ((float)py > cy_b) dy = (float)py - cy_b;
+        uint16_t *row = &g->buf[py * GFX_W];
+        int is_flat_y = (py >= flat_y0 && py < flat_y1);
+        if (is_flat_y) {
+            if (fill_a > 0)
+                fill_span_blend(row + x0, x1 - x0, fill_col, fill_a);
+            if (brd_a > 0) {
+                if (ox >= x0 && ox < x1) blend_px(g, ox, py, brd_col, brd_a);
+                if (ox + w - 1 >= x0 && ox + w - 1 < x1 && ox + w - 1 != ox)
+                    blend_px(g, ox + w - 1, py, brd_col, brd_a);
+            }
+            continue;
+        }
 
-        for (int px = x0; px < x1; px++) {
-            float dx = 0.0f;
-            if ((float)px < cx_l) dx = cx_l - (float)px;
-            else if ((float)px > cx_r) dx = (float)px - cx_r;
+        float dy = ((float)py < cy_t) ? (cy_t - (float)py) : ((float)py - cy_b);
+        int is_tb = (py == oy || py == oy + h - 1);
 
-            if (dx == 0.0f && dy == 0.0f) {
-                if (brd_a > 0 && (px == ox || px == ox + w - 1 || py == oy || py == oy + h - 1)) {
-                    if (fill_a > 0) blend_px(g, px, py, fill_col, fill_a);
-                    blend_px(g, px, py, brd_col, brd_a);
-                } else if (fill_a > 0) {
-                    blend_px(g, px, py, fill_col, fill_a);
-                }
+        /* Left corner strip */
+        for (int px = x0; px < left_end; px++) {
+            float dx = cx_l - (float)px;
+            if (dx <= 0.0f) {
+                if (fill_a > 0) blend_px(g, px, py, fill_col, fill_a);
+                if (brd_a > 0 && is_tb) blend_px(g, px, py, brd_col, brd_a);
                 continue;
             }
-
             float dist = sqrtf(dx * dx + dy * dy) - fr;
             if (dist >= 0.6f) continue;
-
             float cov = 0.5f - dist;
             if (cov > 1.0f) cov = 1.0f;
             if (cov < 0.0f) cov = 0.0f;
-
-            if (fill_a > 0) {
-                blend_px(g, px, py, fill_col, (int)(fill_a * cov));
+            if (fill_a > 0) blend_px(g, px, py, fill_col, (int)(fill_a * cov));
+            if (brd_a > 0 && dist >= -1.35f) {
+                float bcov = 1.0f - fabsf(dist + 0.35f);
+                if (bcov > 0.0f) {
+                    if (bcov > 1.0f) bcov = 1.0f;
+                    blend_px(g, px, py, brd_col, (int)(brd_a * bcov));
+                }
             }
+        }
+
+        /* Flat middle segment */
+        if (right_start > left_end) {
+            if (fill_a > 0)
+                fill_span_blend(row + left_end, right_start - left_end, fill_col, fill_a);
+            if (brd_a > 0 && is_tb)
+                fill_span_blend(row + left_end, right_start - left_end, brd_col, brd_a);
+        }
+
+        /* Right corner strip */
+        for (int px = right_start; px < x1; px++) {
+            float dx = (float)px - cx_r;
+            if (dx <= 0.0f) {
+                if (fill_a > 0) blend_px(g, px, py, fill_col, fill_a);
+                if (brd_a > 0 && is_tb) blend_px(g, px, py, brd_col, brd_a);
+                continue;
+            }
+            float dist = sqrtf(dx * dx + dy * dy) - fr;
+            if (dist >= 0.6f) continue;
+            float cov = 0.5f - dist;
+            if (cov > 1.0f) cov = 1.0f;
+            if (cov < 0.0f) cov = 0.0f;
+            if (fill_a > 0) blend_px(g, px, py, fill_col, (int)(fill_a * cov));
             if (brd_a > 0 && dist >= -1.35f) {
                 float bcov = 1.0f - fabsf(dist + 0.35f);
                 if (bcov > 0.0f) {
@@ -1670,11 +1822,29 @@ void gfx_glass_card(gfx_ctx_t *g, int x, int y, int w, int h, int rad, int activ
     int ox = x + g->ox, oy = y + g->oy;
     if (rad * 2 > w) rad = w / 2;
     if (rad * 2 > h) rad = h / 2;
+    if (rad < 0) rad = 0;
 
     int x0 = ox < g->clip_x0 ? g->clip_x0 : ox;
     int y0 = oy < g->clip_y0 ? g->clip_y0 : oy;
     int x1 = (ox + w) > g->clip_x1 ? g->clip_x1 : (ox + w);
     int y1 = (oy + h) > g->clip_y1 ? g->clip_y1 : (oy + h);
+    if (x1 <= x0 || y1 <= y0) return;
+
+    const uint16_t *glass_lut = active_blue ? g_wp_glass_act_565 : g_wp_glass_565;
+
+    gfx_col_t brd_c = active_blue
+                    ? ((g->active_theme < BUILTIN_THEME_CNT) ? RGB(76, 142, 255) : th->accent2)
+                    : th->card_border;
+    int brd_base_a  = active_blue ? 132 : th->border_alpha;
+
+    int flat_y0 = oy + rad;
+    int flat_y1 = oy + h - rad;
+    int left_end = ox + rad;
+    int right_start = ox + w - rad;
+    if (left_end < x0) left_end = x0;
+    if (left_end > x1) left_end = x1;
+    if (right_start < left_end) right_start = left_end;
+    if (right_start > x1) right_start = x1;
 
     float cx_l = (float)(ox + rad) - 0.5f;
     float cx_r = (float)(ox + w - rad) - 0.5f;
@@ -1686,11 +1856,9 @@ void gfx_glass_card(gfx_ctx_t *g, int x, int y, int w, int h, int rad, int activ
     int tg = (th->card_bg >> 8) & 0xff;
     int tb = th->card_bg & 0xff;
     int ta = th->card_alpha;
-
     if (active_blue) {
         if (g->active_theme < BUILTIN_THEME_CNT && !th->is_light) {
-            tr = 20; tg = 36; tb = 70;
-            ta = 172;
+            tr = 20; tg = 36; tb = 70; ta = 172;
         } else {
             int ar = (th->accent >> 16) & 0xff;
             int ag = (th->accent >> 8) & 0xff;
@@ -1707,55 +1875,77 @@ void gfx_glass_card(gfx_ctx_t *g, int x, int y, int w, int h, int rad, int activ
             }
         }
     }
-
-    gfx_col_t brd_c = active_blue
-                    ? ((g->active_theme < BUILTIN_THEME_CNT) ? RGB(76, 142, 255) : th->accent2)
-                    : th->card_border;
-    int brd_base_a  = active_blue ? 132 : th->border_alpha;
+    int inv = 255 - ta;
 
     for (int py = y0; py < y1; py++) {
-        float dy = 0.0f;
-        if ((float)py < cy_t) dy = cy_t - (float)py;
-        else if ((float)py > cy_b) dy = (float)py - cy_b;
-
-        /* Subtle top-to-bottom specular sheen on border */
+        int row = py * GFX_W;
         int v_sheen = ((oy + h - py) * 14) / (h > 1 ? h : 1);
         int brd_a = brd_base_a + (active_blue ? 0 : (v_sheen - 6));
         if (brd_a < 12) brd_a = 12;
         if (brd_a > 240) brd_a = 240;
 
-        for (int px = x0; px < x1; px++) {
-            float dx = 0.0f;
-            if ((float)px < cx_l) dx = cx_l - (float)px;
-            else if ((float)px > cx_r) dx = (float)px - cx_r;
+        if (py >= flat_y0 && py < flat_y1) {
+            memcpy(&g->buf[row + x0], &glass_lut[row + x0], (size_t)(x1 - x0) * sizeof(uint16_t));
+            if (ox >= x0 && ox < x1) blend_px(g, ox, py, brd_c, brd_a);
+            if (ox + w - 1 >= x0 && ox + w - 1 < x1 && ox + w - 1 != ox)
+                blend_px(g, ox + w - 1, py, brd_c, brd_a);
+            continue;
+        }
 
-            /* Sample pre-blurred wallpaper underneath for genuine frosted glass */
-            uint32_t blur_c = g_wp_blur[py * GFX_W + px];
-            int br = (blur_c >> 16) & 0xff;
-            int bgc = (blur_c >> 8) & 0xff;
-            int bb = blur_c & 0xff;
+        float dy = ((float)py < cy_t) ? (cy_t - (float)py) : ((float)py - cy_b);
+        int is_tb = (py == oy || py == oy + h - 1);
 
-            int inv = 255 - ta;
-            int gr = (tr * ta + br * inv) >> 8;
-            int gg = (tg * ta + bgc * inv) >> 8;
-            int gb = (tb * ta + bb * inv) >> 8;
-
-            if (dx == 0.0f && dy == 0.0f) {
-                g->buf[py * GFX_W + px] = rgb_dither_565(gr, gg, gb, px, py);
-                if (px == ox || px == ox + w - 1 || py == oy || py == oy + h - 1) {
-                    blend_px(g, px, py, brd_c, brd_a);
-                }
+        /* Left corner AA strip */
+        for (int px = x0; px < left_end; px++) {
+            float dx = cx_l - (float)px;
+            if (dx <= 0.0f) {
+                g->buf[row + px] = glass_lut[row + px];
+                if (is_tb) blend_px(g, px, py, brd_c, brd_a);
                 continue;
             }
-
             float dist = sqrtf(dx * dx + dy * dy) - fr;
             if (dist >= 0.6f) continue;
-
+            uint32_t bc = g_wp_blur[row + px];
+            int gr = (tr * ta + (int)((bc >> 16) & 0xff) * inv) >> 8;
+            int gg = (tg * ta + (int)((bc >> 8) & 0xff) * inv) >> 8;
+            int gb = (tb * ta + (int)(bc & 0xff) * inv) >> 8;
             float cov = 0.5f - dist;
             if (cov > 1.0f) cov = 1.0f;
-            if (cov > 0.0f) {
-                blend_px(g, px, py, RGB(gr, gg, gb), (int)(255.0f * cov));
+            if (cov > 0.0f) blend_px(g, px, py, RGB(gr, gg, gb), (int)(255.0f * cov));
+            if (dist >= -1.35f) {
+                float bcov = 1.0f - fabsf(dist + 0.35f);
+                if (bcov > 0.0f) {
+                    if (bcov > 1.0f) bcov = 1.0f;
+                    blend_px(g, px, py, brd_c, (int)((float)brd_a * bcov));
+                }
             }
+        }
+
+        /* Flat middle segment */
+        if (right_start > left_end) {
+            memcpy(&g->buf[row + left_end], &glass_lut[row + left_end],
+                   (size_t)(right_start - left_end) * sizeof(uint16_t));
+            if (is_tb)
+                fill_span_blend(&g->buf[row + left_end], right_start - left_end, brd_c, brd_a);
+        }
+
+        /* Right corner AA strip */
+        for (int px = right_start; px < x1; px++) {
+            float dx = (float)px - cx_r;
+            if (dx <= 0.0f) {
+                g->buf[row + px] = glass_lut[row + px];
+                if (is_tb) blend_px(g, px, py, brd_c, brd_a);
+                continue;
+            }
+            float dist = sqrtf(dx * dx + dy * dy) - fr;
+            if (dist >= 0.6f) continue;
+            uint32_t bc = g_wp_blur[row + px];
+            int gr = (tr * ta + (int)((bc >> 16) & 0xff) * inv) >> 8;
+            int gg = (tg * ta + (int)((bc >> 8) & 0xff) * inv) >> 8;
+            int gb = (tb * ta + (int)(bc & 0xff) * inv) >> 8;
+            float cov = 0.5f - dist;
+            if (cov > 1.0f) cov = 1.0f;
+            if (cov > 0.0f) blend_px(g, px, py, RGB(gr, gg, gb), (int)(255.0f * cov));
             if (dist >= -1.35f) {
                 float bcov = 1.0f - fabsf(dist + 0.35f);
                 if (bcov > 0.0f) {
@@ -2014,14 +2204,50 @@ void gfx_bar(gfx_ctx_t *g, int x, int y, int w, int h, int pct, gfx_col_t fg, gf
 
 void gfx_qr(gfx_ctx_t *g, int x, int y, int box_px, const char *payload)
 {
-    uint8_t qrcode[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
-    uint8_t temp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
-    if (!qrcodegen_encodeText(payload ? payload : "WIFI:S:ZTE_U60Pro;;",
-                              temp, qrcode, qrcodegen_Ecc_MEDIUM,
-                              1, 10, qrcodegen_Mask_AUTO, true)) {
-        return;
+    typedef struct {
+        char    payload[256];
+        int     sz;
+        uint8_t valid;
+        uint8_t modules[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+    } qr_cache_slot_t;
+    static qr_cache_slot_t s_qr_cache[2];
+    static int s_qr_rr = 0;
+
+    const char *txt = payload ? payload : "WIFI:S:ZTE_U60Pro;;";
+    size_t tlen = strlen(txt);
+    const uint8_t *qptr = NULL;
+    int sz = 0;
+    uint8_t local_qr[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+
+    if (tlen < sizeof(s_qr_cache[0].payload)) {
+        for (int i = 0; i < 2; i++) {
+            if (s_qr_cache[i].valid && strcmp(s_qr_cache[i].payload, txt) == 0) {
+                qptr = s_qr_cache[i].modules;
+                sz = s_qr_cache[i].sz;
+                break;
+            }
+        }
     }
-    int sz = qrcodegen_getSize(qrcode);
+    if (!qptr) {
+        uint8_t temp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+        if (!qrcodegen_encodeText(txt, temp, local_qr, qrcodegen_Ecc_MEDIUM,
+                                  1, 10, qrcodegen_Mask_AUTO, true)) {
+            return;
+        }
+        sz = qrcodegen_getSize(local_qr);
+        if (tlen < sizeof(s_qr_cache[0].payload)) {
+            qr_cache_slot_t *sl = &s_qr_cache[s_qr_rr];
+            s_qr_rr ^= 1;
+            memcpy(sl->payload, txt, tlen + 1);
+            memcpy(sl->modules, local_qr, sizeof(sl->modules));
+            sl->sz = sz;
+            sl->valid = 1;
+            qptr = sl->modules;
+        } else {
+            qptr = local_qr;
+        }
+    }
+
     int quiet = 2;
     int scale = box_px / (sz + quiet * 2);
     if (scale < 1) scale = 1;
@@ -2030,11 +2256,24 @@ void gfx_qr(gfx_ctx_t *g, int x, int y, int box_px, const char *payload)
     int oy = y + (box_px - total) / 2;
 
     gfx_round_rect(g, x, y, box_px, box_px, 8, RGB(244, 246, 250), 252, RGB(255, 255, 255), 120);
+    gfx_col_t dark = RGB(12, 18, 30);
+    uint16_t dark565 = col_to_565(dark);
     for (int qy = 0; qy < sz; qy++) {
+        int dy0 = oy + (qy + quiet) * scale + g->oy;
+        int dy1 = dy0 + scale;
+        if (dy0 < g->clip_y0) dy0 = g->clip_y0;
+        if (dy1 > g->clip_y1) dy1 = g->clip_y1;
+        if (dy1 <= dy0) continue;
         for (int qx = 0; qx < sz; qx++) {
-            if (qrcodegen_getModule(qrcode, qx, qy)) {
-                gfx_fill_rect(g, ox + (qx + quiet) * scale, oy + (qy + quiet) * scale,
-                              scale, scale, RGB(12, 18, 30), 255);
+            if (!qrcodegen_getModule(qptr, qx, qy)) continue;
+            int dx0 = ox + (qx + quiet) * scale + g->ox;
+            int dx1 = dx0 + scale;
+            if (dx0 < g->clip_x0) dx0 = g->clip_x0;
+            if (dx1 > g->clip_x1) dx1 = g->clip_x1;
+            if (dx1 <= dx0) continue;
+            for (int py = dy0; py < dy1; py++) {
+                uint16_t *row = &g->buf[py * GFX_W];
+                for (int px = dx0; px < dx1; px++) row[px] = dark565;
             }
         }
     }
@@ -2487,25 +2726,80 @@ int gfx_hit_test(const gfx_ctx_t *g, int tx, int ty, int *out_param)
 }
 
 /* ---- DRM Scanout Presentation & BMP Screenshot ---- */
-void gfx_stage_fb(const gfx_ctx_t *g, drm_disp_t *disp)
+int gfx_diff_update(const uint16_t *src, uint16_t *prev_buf, int force_full,
+                    int *out_y0, int *out_y1)
 {
-    if (!g || !disp || !disp->fb) return;
+    if (!src || !prev_buf) return 0;
+    if (force_full) {
+        memcpy(prev_buf, src, (size_t)(GFX_W * GFX_H) * sizeof(uint16_t));
+        if (out_y0) *out_y0 = 0;
+        if (out_y1) *out_y1 = GFX_H - 1;
+        return 1;
+    }
+    int y0 = -1, y1 = -1;
+    const size_t row_bytes = (size_t)GFX_W * sizeof(uint16_t);
+    for (int y = 0; y < GFX_H; y++) {
+        const uint16_t *sr = src + y * GFX_W;
+        uint16_t *pr = prev_buf + y * GFX_W;
+        if (memcmp(pr, sr, row_bytes) != 0) {
+            memcpy(pr, sr, row_bytes);
+            if (y0 < 0) y0 = y;
+            y1 = y;
+        }
+    }
+    if (y0 < 0) return 0;
+    if (out_y0) *out_y0 = y0;
+    if (out_y1) *out_y1 = y1;
+    return 1;
+}
+
+void gfx_stage_buf_rows(const uint16_t *src, drm_disp_t *disp, int y0, int y1)
+{
+    if (!src || !disp || !disp->fb) return;
     int W = disp->width < GFX_W ? disp->width : GFX_W;
     int H = disp->height < GFX_H ? disp->height : GFX_H;
+    if (y0 < 0) y0 = 0;
+    if (y1 >= H) y1 = H - 1;
+    if (y1 < y0) return;
 
 #if DEVUI_ROTATE_180
-    for (int y = 0; y < H; y++) {
-        uint16_t *dst_row = disp->fb + (disp->height - 1 - y) * disp->pitch_px;
-        const uint16_t *src_row = &g->buf[y * GFX_W];
-        for (int x = 0; x < W; x++) {
-            dst_row[disp->width - 1 - x] = src_row[x];
+    int py0 = (disp->height - 1) - y1;
+    int py1 = (disp->height - 1) - y0;
+    if (py0 < 0) py0 = 0;
+    if (py1 >= disp->height) py1 = disp->height - 1;
+    for (int py = py0; py <= py1; py++) {
+        int ly = (disp->height - 1) - py;
+        if (ly < 0 || ly >= H) continue;
+        const uint16_t *src_row = src + ly * GFX_W;
+        uint16_t *dst_row = disp->fb + py * disp->pitch_px;
+        int dx = disp->width - W;
+        if (dx < 0) dx = 0;
+        int rem = W;
+#if defined(__ARM_NEON)
+        while (rem >= 8) {
+            uint16x8_t v = vld1q_u16(src_row + (rem - 8));
+            uint16x8_t r64 = vrev64q_u16(v);
+            uint16x8_t rev = vextq_u16(r64, r64, 4);
+            vst1q_u16(dst_row + dx, rev);
+            dx += 8;
+            rem -= 8;
+        }
+#endif
+        while (rem > 0) {
+            dst_row[dx++] = src_row[--rem];
         }
     }
 #else
-    for (int y = 0; y < H; y++) {
-        memcpy(disp->fb + y * disp->pitch_px, &g->buf[y * GFX_W], (size_t)W * 2);
+    for (int py = y0; py <= y1; py++) {
+        memcpy(disp->fb + py * disp->pitch_px, src + py * GFX_W, (size_t)W * 2);
     }
 #endif
+}
+
+void gfx_stage_fb(const gfx_ctx_t *g, drm_disp_t *disp)
+{
+    if (!g || !disp || !disp->fb) return;
+    gfx_stage_buf_rows(g->buf, disp, 0, GFX_H - 1);
 }
 
 void gfx_present(const gfx_ctx_t *g, drm_disp_t *disp)
@@ -2518,20 +2812,18 @@ void gfx_present(const gfx_ctx_t *g, drm_disp_t *disp)
     int W = disp->width < GFX_W ? disp->width : GFX_W;
     int H = disp->height < GFX_H ? disp->height : GFX_H;
 
-    /* Dirty-frame comparison in cached RAM: skip uncached CMA memcpy + QPIC SPS BAM DMA
-     * + icc_set_bw bus vote + kernel qpic_display_fb_mark_dirty dmesg spam when static! */
-    if (disp->fb_epoch != 0 &&
-        disp->fb_epoch == s_prev_epoch &&
-        W == s_prev_w && H == s_prev_h &&
-        memcmp(s_prev_buf, g->buf, sizeof(g->buf)) == 0) {
+    int force_full = (disp->fb_epoch == 0 ||
+                      disp->fb_epoch != s_prev_epoch ||
+                      W != s_prev_w || H != s_prev_h);
+    int y0 = 0, y1 = H - 1;
+    if (!gfx_diff_update(g->buf, s_prev_buf, force_full, &y0, &y1))
         return;
-    }
-    memcpy(s_prev_buf, g->buf, sizeof(g->buf));
+
     s_prev_epoch = disp->fb_epoch ? disp->fb_epoch : 1u;
     s_prev_w = W;
     s_prev_h = H;
 
-    gfx_stage_fb(g, disp);
+    gfx_stage_buf_rows(g->buf, disp, y0, y1);
     drm_disp_dirty(disp, 0, 0, disp->width - 1, disp->height - 1);
 }
 

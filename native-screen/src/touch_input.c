@@ -173,13 +173,20 @@ void touch_input_read(touch_input_t *t, int *x, int *y, int *pressed)
         return;
     }
 
-    struct input_event_compat ev;
     int new_press = t->pressed;
 
-    /* Drain everything currently available (non-blocking). Accumulate the
-     * latest raw axis values, then resolve once per SYN_REPORT so the X/Y
-     * transform is always applied to a coherent pair. */
-    while (read(t->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+    /* Batch-read evdev events into userspace buffer (1 syscall per burst) and
+     * stop immediately on a release-edge SYN_REPORT so back-to-back taps never
+     * coalesce into a single drag. */
+    for (;;) {
+        if (t->ev_pos >= t->ev_len) {
+            ssize_t nr = read(t->fd, t->ev_buf, sizeof(t->ev_buf));
+            if (nr < (ssize_t)sizeof(t->ev_buf[0]))
+                break;
+            t->ev_pos = 0;
+            t->ev_len = (int)(nr / (ssize_t)sizeof(t->ev_buf[0]));
+        }
+        touch_ev_compat_t ev = t->ev_buf[t->ev_pos++];
         if (ev.type == EV_ABS) {
             switch (ev.code) {
             case ABS_MT_SLOT:       t->cur_slot = ev.value; break;
@@ -201,17 +208,43 @@ void touch_input_read(touch_input_t *t, int *x, int *y, int *pressed)
             int sx = scale(t->raw_cur_x, t->raw_min_x, t->raw_max_x, t->screen_w - 1);
             int sy = scale(t->raw_cur_y, t->raw_min_y, t->raw_max_y, t->screen_h - 1);
             apply_transform(t, &sx, &sy);
+            int64_t ev_us = (int64_t)ev.sec * 1000000LL + (int64_t)ev.usec;
             int was = t->pressed;
             t->cur_x = sx;
             t->cur_y = sy;
             t->pressed = new_press;
-            if (!was && new_press) {              /* press down: remember origin */
+            if (!was && new_press) {              /* press down: remember origin & reset velocity */
                 t->press_x = sx; t->press_y = sy; t->in_tap = 1;
-            } else if (was && new_press && t->in_tap) {
-                int dx = sx - t->press_x, dy = sy - t->press_y;
-                if (dx * dx + dy * dy > 14 * 14)
-                    t->in_tap = 0;
+                t->vel_x = 0.0f; t->vel_y = 0.0f;
+                t->last_ev_us = ev_us;
+                t->last_vel_x_px = sx; t->last_vel_y_px = sy;
+            } else if (was && new_press) {
+                if (t->in_tap) {
+                    int dx = sx - t->press_x, dy = sy - t->press_y;
+                    if (dx * dx + dy * dy > 14 * 14)
+                        t->in_tap = 0;
+                }
+                if (ev_us > t->last_ev_us) {
+                    float dt_s = (float)(ev_us - t->last_ev_us) * 1e-6f;
+                    if (dt_s >= 0.002f && dt_s <= 0.12f) {
+                        float ivx = (float)(sx - t->last_vel_x_px) / dt_s;
+                        float ivy = (float)(sy - t->last_vel_y_px) / dt_s;
+                        t->vel_x = t->vel_x * 0.45f + ivx * 0.55f;
+                        t->vel_y = t->vel_y * 0.45f + ivy * 0.55f;
+                        t->last_ev_us = ev_us;
+                        t->last_vel_x_px = sx; t->last_vel_y_px = sy;
+                    } else if (dt_s > 0.12f) {
+                        t->vel_x *= 0.2f;
+                        t->vel_y *= 0.2f;
+                        t->last_ev_us = ev_us;
+                        t->last_vel_x_px = sx; t->last_vel_y_px = sy;
+                    }
+                }
             } else if (was && !new_press) {       /* release: record stroke; latch tap only if never left 14px */
+                if (ev_us > t->last_ev_us && (float)(ev_us - t->last_ev_us) * 1e-6f > 0.12f) {
+                    t->vel_x *= 0.2f;
+                    t->vel_y *= 0.2f;
+                }
                 int dx = sx - t->press_x, dy = sy - t->press_y;
                 int ns = (t->strokeq_tail + 1) % TOUCH_INPUT_QUEUE_LEN;
                 if (ns != t->strokeq_head) {
@@ -230,6 +263,8 @@ void touch_input_read(touch_input_t *t, int *x, int *y, int *pressed)
                     }
                 }
                 t->in_tap = 0;
+                s_report_count++;
+                break; /* isolate release edge cleanly */
             }
             s_report_count++;
         }
@@ -305,6 +340,17 @@ int touch_input_take_swu_wake(touch_input_t *t)
     if (!t || !t->swu_wake) return 0;
     t->swu_wake = 0;
     return 1;
+}
+
+int touch_input_has_pending(const touch_input_t *t)
+{
+    return (t && t->ev_pos < t->ev_len) ? 1 : 0;
+}
+
+void touch_input_velocity(const touch_input_t *t, float *vx, float *vy)
+{
+    if (vx) *vx = t ? t->vel_x : 0.0f;
+    if (vy) *vy = t ? t->vel_y : 0.0f;
 }
 
 unsigned long touch_input_report_count(void) { return s_report_count; }
