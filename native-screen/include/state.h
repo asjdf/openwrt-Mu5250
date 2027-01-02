@@ -66,6 +66,11 @@ typedef struct {
     int  tx_mbps;
     int  rx_mbps;
     int  rate_mbps;
+    int  is_guest;
+    int  blocked;
+    int  no_corp;
+    int  oc_bypass;
+    int  limit_mbps;
 } u60_client_t;
 
 typedef struct {
@@ -268,6 +273,21 @@ typedef struct {
     char qr_payload[160];
     u60_client_t clients[MAX_CLIENTS];
     int  client_n;
+
+    /* Guest Wi-Fi (isolated br-guest) */
+    int      guest_enabled;
+    int      guest_active;
+    int      guest_paused_wisp;
+    int      guest_band;        /* 0=2.4G, 1=5G */
+    char     guest_ssid[36];
+    char     guest_key[36];
+    char     guest_enc[16];
+    int      guest_isolate;
+    int      guest_allow_proxy;
+    int      guest_limit_mbps;
+    int      guest_client_n;
+    uint32_t guest_pend_until;
+    int      guest_pend_val;
 
     /* Async Pending Convergence Locks (anti-bounce + spinner state) */
     uint32_t wf_pend_until[3];
@@ -542,6 +562,7 @@ void state_init(u60_state_t *s);
 void state_save_prefs(const u60_state_t *s);
 void state_load_demo(u60_state_t *s);
 void state_wifi_band_qr(const u60_state_t *s, int band_idx, char *out, size_t cap);
+void state_wifi_guest_qr(const u60_state_t *s, char *out, size_t cap);
 
 /* Fast periodic poll (called from main loop, time-gated internally) */
 int  state_poll(u60_state_t *s, uint32_t now_ms);
@@ -609,6 +630,14 @@ void state_act_warmer_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_warmer_set(u60_state_t *s, double target_w, int dur_min, uint32_t now_ms);
 void state_act_warmer_set_kv(u60_state_t *s, const char *key, const char *val, uint32_t now_ms);
 void state_act_warmer_reset(u60_state_t *s, uint32_t now_ms);
+void state_guest_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
+void state_client_pol_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
+void state_act_guest_toggle(u60_state_t *s, int enable, uint32_t now_ms);
+void state_act_guest_set_kv(u60_state_t *s, const char *key, const char *val, uint32_t now_ms);
+void state_act_guest_regen_key(u60_state_t *s, uint32_t now_ms);
+void state_act_client_set(u60_state_t *s, const char *mac, const char *field, int val, uint32_t now_ms);
+void state_act_client_reset(u60_state_t *s, const char *mac, uint32_t now_ms);
+void state_act_client_kick(u60_state_t *s, const char *mac, uint32_t now_ms);
 void state_act_chg_suspend_toggle(u60_state_t *s);
 void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);

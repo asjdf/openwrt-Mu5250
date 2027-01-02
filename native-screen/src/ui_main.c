@@ -76,6 +76,8 @@ enum {
     SUB_CORP_DNS    = 25,
     SUB_OC_CONFIGS  = 26,
     SUB_WARMER      = 27,
+    SUB_WIFI_GUEST  = 28,
+    SUB_CLIENT_DETAIL = 29,
 };
 
 enum {
@@ -231,6 +233,20 @@ enum {
     ACT_WARMER_USB_ONLY,
     ACT_WARMER_KEEP_AWAKE,
     ACT_WARMER_RESET,
+    ACT_GUEST_TOGGLE,
+    ACT_GUEST_BAND,
+    ACT_GUEST_LIMIT,
+    ACT_GUEST_ISOLATE,
+    ACT_GUEST_PROXY,
+    ACT_GUEST_REGEN_KEY,
+    ACT_GUEST_REVEAL,
+    ACT_CLI_OPEN,
+    ACT_CLI_NO_CORP,
+    ACT_CLI_OC_BYPASS,
+    ACT_CLI_BLOCK,
+    ACT_CLI_LIMIT,
+    ACT_CLI_RESET,
+    ACT_CLI_KICK,
 };
 
 static const int NR_BAND_LIST[]  = { 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 };
@@ -699,6 +715,8 @@ typedef struct {
     int      dns_kb_en;
     char     dns_edit_domain[64];
     char     dns_edit_ip[20];
+    int      guest_reveal_key;
+    char     cli_sel_mac[20];
     char     toast[96];
     uint32_t toast_until;
 } ui_nav_t;
@@ -3351,10 +3369,17 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     int txp = s->wf_txp[1] > 0 ? s->wf_txp[1] : 22;
     int chprobe_busy = s->chprobe_scanning || ms_before(now_ms, s->chprobe_pend_until);
     const char *p_mode = txp >= 22 ? "高功率" : (txp >= 18 ? "标准" : "节能");
-    const char *t_titles[3] = { "发射功率", "国家地区", "信道探测" };
+    (void)p_mode;
+    const char *t_titles[3] = { "访客网络", "射频设置", "信道探测" };
     char s0[24], s1[24], s2[24];
-    snprintf(s0, sizeof(s0), "%s %ddBm", p_mode, txp);
-    snprintf(s1, sizeof(s1), "%s", s->wifi_country[0] ? s->wifi_country : "CN");
+    int g_live = (s->guest_enabled && !s->guest_paused_wisp);
+    if (s->guest_paused_wisp)
+        snprintf(s0, sizeof(s0), "中继暂停");
+    else if (s->guest_enabled)
+        snprintf(s0, sizeof(s0), "已开 · %d台", s->guest_client_n);
+    else
+        snprintf(s0, sizeof(s0), "已关闭");
+    snprintf(s1, sizeof(s1), "%ddBm · %s", txp, s->wifi_country[0] ? s->wifi_country : "CN");
     if (chprobe_busy)
         snprintf(s2, sizeof(s2), "探测中...");
     else if (any_on && s->wf_ch[btab] > 0)
@@ -3362,14 +3387,15 @@ static void draw_page_wifi(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *n
     else
         snprintf(s2, sizeof(s2), "频谱与干扰");
     const char *t_subs[3] = { s0, s1, s2 };
-    int t_sub_ids[3] = { SUB_WIFI_CFG, SUB_WIFI_CFG, SUB_WIFI_CHAN };
+    int t_sub_ids[3] = { SUB_WIFI_GUEST, SUB_WIFI_CFG, SUB_WIFI_CHAN };
 
     for (int i = 0; i < 3; i++) {
         int cx = 10 + i * 102 + (i == 2 ? 1 : 0);
         int cw = (i == 1) ? 96 : 95;
-        int tile_busy = (i < 2) ? ms_before(now_ms, s->wf_cfg_pend_until)
-                                : (chprobe_busy || ms_before(now_ms, s->wf_cfg_pend_until));
-        gfx_glass_card(g, cx, 372, cw, 66, 14, 0);
+        int tile_busy = (i == 0) ? ms_before(now_ms, s->guest_pend_until)
+                      : ((i == 1) ? ms_before(now_ms, s->wf_cfg_pend_until)
+                                  : (chprobe_busy || ms_before(now_ms, s->wf_cfg_pend_until)));
+        gfx_glass_card(g, cx, 372, cw, 66, 14, (i == 0 && g_live));
         gfx_text_vcenter(g, FONT_UI, 14, cx + 11, 393, t_titles[i], th->txt_main, 255, ALIGN_LEFT);
         if (tile_busy) {
             gfx_spinner(g, (float)(cx + cw - 12), 393.0f, 4.6f, 1.5f, now_ms, RGB(96, 165, 250));
@@ -5952,6 +5978,115 @@ static int draw_sub_wifi_cfg(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms
     return y + 142;
 }
 
+static int draw_sub_wifi_guest(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv,
+                               uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[96], qr_str[160];
+    int g_busy = ms_before(now_ms, s->guest_pend_until);
+    gfx_col_t teal_c  = RGB(20, 184, 166);
+    gfx_col_t blue_c  = RGB(59, 130, 246);
+    gfx_col_t blue_bc = RGB(96, 165, 250);
+    gfx_col_t pill_bg = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
+    int pill_a  = th->is_light ? 14 : 20;
+    int pill_ba = th->is_light ? 28 : 30;
+    int div_a   = th->is_light ? 24 : 28;
+
+    /* Card 1: Status, Switch, QR, SSID & Password (y=66, h=154) */
+    int y = 66;
+    gfx_glass_card(g, 10, y, 300, 154, 16, s->guest_enabled && !s->guest_paused_wisp);
+    int tw = gfx_text_vcenter(g, FONT_UI, 14, 22, y + 19, "访客 Wi-Fi", th->txt_main, 255, ALIGN_LEFT);
+    const char *st_lbl = s->guest_paused_wisp ? "中继暂停"
+                       : (s->guest_active ? "运行中" : (s->guest_enabled ? "启动中" : "已关闭"));
+    gfx_col_t st_col = s->guest_paused_wisp ? th->warn
+                     : (s->guest_enabled ? (s->guest_active ? teal_c : blue_bc) : th->txt_muted);
+    int px = 22 + tw + 8;
+    int pw = gfx_text_width(FONT_UI, 10, st_lbl) + 14;
+    if (pw < 44) pw = 44;
+    gfx_round_rect(g, px, y + 10, pw, 18, 9, st_col, th->is_light ? 34 : 48, st_col, th->is_light ? 135 : 160);
+    gfx_text_vcenter(g, FONT_UI, 10, px + pw / 2, y + 19, st_lbl, st_col, 255, ALIGN_CENTER);
+
+    gfx_ios_switch_busy(g, 256, y + 8, 42, 22, s->guest_enabled, g_busy, now_ms);
+    gfx_hit_add(g, 232, y, 78, 40, ACT_GUEST_TOGGLE, 0);
+
+    state_wifi_guest_qr(s, qr_str, sizeof(qr_str));
+    gfx_qr(g, 22, y + 46, 92, qr_str);
+    gfx_hit_add(g, 18, y + 42, 100, 100, ACT_QR_MODAL, 2);
+
+    const char *gssid = s->guest_ssid[0] ? s->guest_ssid : "U60Pro_Guest";
+    utf8_fit_px(buf, sizeof(buf), gssid, FONT_UI, 15, 172);
+    gfx_text_vcenter(g, FONT_UI, 15, 126, y + 58, buf, th->txt_main, 255, ALIGN_LEFT);
+
+    if (nv->guest_reveal_key) {
+        char kbuf[64];
+        utf8_fit_px(kbuf, sizeof(kbuf), s->guest_key[0] ? s->guest_key : "无密码", FONT_NUM, 13, 146);
+        int kw = gfx_text_vcenter(g, FONT_NUM, 13, 126, y + 83, kbuf, th->txt_sub, 245, ALIGN_LEFT);
+        gfx_icon_eye(g, 126 + kw + 14, y + 83, 1, th->txt_sub);
+    } else {
+        int kw = gfx_text_vcenter(g, FONT_UI, 13, 126, y + 83, "••••••••", th->txt_sub, 245, ALIGN_LEFT);
+        gfx_icon_eye(g, 126 + kw + 14, y + 83, 0, th->txt_sub);
+    }
+    gfx_hit_add(g, 122, y + 70, 176, 26, ACT_GUEST_REVEAL, 0);
+
+    gfx_round_rect(g, 126, y + 100, 68, 24, 8, pill_bg, pill_a + 4, pill_bg, pill_ba);
+    gfx_text_vcenter(g, FONT_UI, 11, 160, y + 112, "换密码", th->txt_main, 245, ALIGN_CENTER);
+    gfx_hit_add(g, 124, y + 98, 72, 28, ACT_GUEST_REGEN_KEY, 0);
+
+    snprintf(buf, sizeof(buf), "192.168.168.0/24 · %d台", s->guest_client_n);
+    utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 10, 174);
+    gfx_text_vcenter(g, FONT_UI, 10, 126, y + 137, buf, th->txt_muted, 225, ALIGN_LEFT);
+
+    /* Card 2: Band & Speed Limit (y=228, h=144) */
+    y = 228;
+    gfx_glass_card(g, 10, y, 300, 144, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 18, "工作频段", th->txt_main, 255, ALIGN_LEFT);
+    const char *b_lbls[2] = { "5G 访客", "2.4G 访客" };
+    int b_vals[2] = { 1, 0 };
+    for (int i = 0; i < 2; i++) {
+        int bx = 22 + i * 142;
+        int on = (s->guest_band == b_vals[i]);
+        gfx_round_rect(g, bx, y + 34, 134, 30, 9,
+                       on ? teal_c : pill_bg, on ? 235 : pill_a,
+                       on ? teal_c : pill_bg, on ? 255 : pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 12, bx + 67, y + 49, b_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 32, 134, 34, ACT_GUEST_BAND, b_vals[i]);
+    }
+    gfx_fill_rect(g, 22, y + 74, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 90, "访客总限速", th->txt_main, 255, ALIGN_LEFT);
+    static const int l_vals[4] = { 0, 5, 15, 30 };
+    static const char *const l_lbls[4] = { "不限速", "5M", "15M", "30M" };
+    for (int i = 0; i < 4; i++) {
+        int bx = 21 + i * 71;
+        int on = (s->guest_limit_mbps == l_vals[i]);
+        gfx_round_rect(g, bx, y + 104, 65, 30, 9,
+                       on ? blue_c : pill_bg, on ? 235 : pill_a,
+                       on ? blue_bc : pill_bg, on ? 140 : pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 11, bx + 32, y + 119, l_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 102, 65, 34, ACT_GUEST_LIMIT, i);
+    }
+
+    /* Card 3: Isolation & OpenClash Toggles (y=380, h=168) */
+    y = 380;
+    gfx_glass_card(g, 10, y, 300, 168, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 22, "客户端隔离", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 10, 22, y + 42, "禁止访客设备互相访问，保护隐私", th->txt_muted, 220, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 21, 42, 22, s->guest_isolate, 0, now_ms);
+    gfx_hit_add(g, 10, y, 300, 64, ACT_GUEST_ISOLATE, 0);
+
+    gfx_fill_rect(g, 22, y + 66, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 88, "允许使用 OpenClash 代理", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 10, 22, y + 108, "关闭时直连 5G，不共享代理与内网解析", th->txt_muted, 220, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 87, 42, 22, s->guest_allow_proxy, 0, now_ms);
+    gfx_hit_add(g, 10, y + 66, 300, 64, ACT_GUEST_PROXY, 0);
+
+    gfx_fill_rect(g, 22, y + 132, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 10, 160, y + 150,
+                     "已强制隔离公司私网、主局域网与路由器后台",
+                     th->ok, 240, ALIGN_CENTER);
+    return y + 178;
+}
+
 static int draw_sub_wifi_chan(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv,
                               uint32_t now_ms, const gfx_theme_t *th)
 {
@@ -6251,6 +6386,16 @@ static int draw_sub_carriers(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme
     return y + 12;
 }
 
+static int draw_cli_tag(gfx_ctx_t *g, int x, int cy, const char *txt, gfx_col_t col, const gfx_theme_t *th)
+{
+    int tw = gfx_text_width(FONT_UI, 9, txt);
+    int w = tw + 10;
+    if (w < 28) w = 28;
+    gfx_round_rect(g, x, cy - 7, w, 14, 4, col, th->is_light ? 30 : 48, col, th->is_light ? 130 : 155);
+    gfx_text_vcenter(g, FONT_UI, 9, x + w / 2, cy, txt, col, 255, ALIGN_CENTER);
+    return x + w + 4;
+}
+
 static int draw_sub_clients(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
 {
     char buf[96], hfit[48];
@@ -6262,36 +6407,40 @@ static int draw_sub_clients(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
     }
     for (int i = 0; i < s->client_n; i++) {
         const u60_client_t *cl = &s->clients[i];
-        gfx_glass_card(g, 10, y, 300, 64, 14, cl->wired);
+        int has_tags = (cl->is_guest || cl->blocked || cl->no_corp || cl->oc_bypass || cl->limit_mbps > 0);
+        int ch = has_tags ? 78 : 64;
+        gfx_glass_card(g, 10, y, 300, ch, 14, cl->wired);
+        gfx_hit_add(g, 10, y, 300, ch, ACT_CLI_OPEN, i);
 
         if (cl->wired) {
             gfx_icon_badge(g, 18, y + 18, 28, RGB(37, 99, 235), ICON_CHIP);
         } else {
-            gfx_round_rect(g, 18, y + 18, 28, 28, 8, RGB(59, 130, 246), 45, RGB(96, 165, 250), 65);
-            gfx_icon_phone(g, 32, y + 32, RGB(147, 197, 253));
+            gfx_col_t ibg = cl->is_guest ? RGB(20, 184, 166) : RGB(59, 130, 246);
+            gfx_round_rect(g, 18, y + 18, 28, 28, 8, ibg, 45, ibg, 75);
+            gfx_icon_phone(g, 32, y + 32, cl->is_guest ? RGB(94, 234, 212) : RGB(147, 197, 253));
         }
 
         const char *ub = (cl->band[0] && strcmp(cl->band, "有线") != 0) ? cl->band : "USB-CDC-NCM";
         const char *hn = cl->hostname[0] ? cl->hostname : (cl->wired ? ub : "无线终端");
-        utf8_fit_px(hfit, sizeof(hfit), hn, FONT_UI, 13, 138);
-        gfx_text_vcenter(g, FONT_UI, 13, 54, y + 21, hfit, th->txt_main, 255, ALIGN_LEFT);
+        utf8_fit_px(hfit, sizeof(hfit), hn, FONT_UI, 13, 136);
+        gfx_text_vcenter(g, FONT_UI, 13, 54, y + 20, hfit, th->txt_main, 255, ALIGN_LEFT);
 
         snprintf(buf, sizeof(buf), "%s · %s",
                  cl->ip[0] ? cl->ip : "--",
                  cl->wired ? ub : (cl->band[0] ? cl->band : "Wi-Fi"));
-        gfx_text_vcenter(g, FONT_UI, 11, 54, y + 43, buf, th->txt_muted, 235, ALIGN_LEFT);
+        utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 10, 162);
+        gfx_text_vcenter(g, FONT_UI, 10, 54, y + 40, buf, th->txt_muted, 235, ALIGN_LEFT);
 
-        /* Right Top: Signal Strength (Wireless dBm / Wired 直连) */
         if (cl->wired) {
-            gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, "有线连接", RGB(96, 165, 250), 250, ALIGN_RIGHT);
+            gfx_text_vcenter(g, FONT_UI, 11, 284, y + 20, "有线连接", RGB(96, 165, 250), 250, ALIGN_RIGHT);
         } else {
             gfx_col_t scol = (cl->signal_dbm >= -68) ? th->ok :
                              ((cl->signal_dbm >= -78) ? th->warn : th->bad);
-            snprintf(buf, sizeof(buf), "信号 %d dBm", cl->signal_dbm);
-            gfx_text_vcenter(g, FONT_UI, 11, 296, y + 21, buf, scol, 250, ALIGN_RIGHT);
+            snprintf(buf, sizeof(buf), "%d dBm", cl->signal_dbm);
+            gfx_text_vcenter(g, FONT_UI, 11, 284, y + 20, buf, scol, 250, ALIGN_RIGHT);
         }
+        gfx_chevron_right(g, 294.0f, (float)(y + 20), 3.2f, th->txt_muted, 215);
 
-        /* Right Bottom: Client Downlink Negotiated Rate (AP TX -> Client RX) */
         int dl_mbps = (cl->tx_mbps > 0) ? cl->tx_mbps : cl->rate_mbps;
         if (cl->wired) {
             if (dl_mbps >= 1000)
@@ -6305,10 +6454,148 @@ static int draw_sub_clients(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_
         } else {
             snprintf(buf, sizeof(buf), "速率同步中");
         }
-        gfx_text_vcenter(g, FONT_UI, 11, 296, y + 43, buf, th->txt_sub, 240, ALIGN_RIGHT);
-        y += 72;
+        gfx_text_vcenter(g, FONT_UI, 10, 296, y + 40, buf, th->txt_sub, 240, ALIGN_RIGHT);
+
+        if (has_tags) {
+            int tx = 54;
+            int ty = y + 61;
+            if (cl->is_guest) tx = draw_cli_tag(g, tx, ty, "访客", RGB(20, 184, 166), th);
+            if (cl->blocked)  tx = draw_cli_tag(g, tx, ty, "已禁网", th->bad, th);
+            if (cl->no_corp && !cl->is_guest) tx = draw_cli_tag(g, tx, ty, "禁私网", th->warn, th);
+            if (cl->oc_bypass) tx = draw_cli_tag(g, tx, ty, "直连", RGB(59, 130, 246), th);
+            if (cl->limit_mbps > 0) {
+                char lbuf[16];
+                snprintf(lbuf, sizeof(lbuf), "限%dM", cl->limit_mbps);
+                tx = draw_cli_tag(g, tx, ty, lbuf, RGB(139, 92, 246), th);
+            }
+            (void)tx;
+        }
+        y += ch + 8;
     }
     return y + 12;
+}
+
+static const u60_client_t *find_sel_client(const u60_state_t *s, const ui_nav_t *nv)
+{
+    if (!nv->cli_sel_mac[0]) return NULL;
+    for (int i = 0; i < s->client_n; i++) {
+        if (!strcasecmp(s->clients[i].mac, nv->cli_sel_mac)) return &s->clients[i];
+    }
+    return NULL;
+}
+
+static int draw_sub_client_detail(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv,
+                                  uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[96];
+    const u60_client_t *cl = find_sel_client(s, nv);
+    int is_guest  = cl ? cl->is_guest : 0;
+    int wired     = cl ? cl->wired : 0;
+    int blocked   = cl ? cl->blocked : 0;
+    int no_corp   = cl ? cl->no_corp : 0;
+    int oc_bypass = cl ? cl->oc_bypass : 0;
+    int lim       = cl ? cl->limit_mbps : 0;
+    const char *mac = nv->cli_sel_mac[0] ? nv->cli_sel_mac : "--";
+
+    gfx_col_t teal_c  = RGB(20, 184, 166);
+    gfx_col_t blue_c  = RGB(59, 130, 246);
+    gfx_col_t blue_bc = RGB(96, 165, 250);
+    gfx_col_t pill_bg = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
+    int pill_a  = th->is_light ? 14 : 20;
+    int pill_ba = th->is_light ? 28 : 30;
+    int div_a   = th->is_light ? 24 : 28;
+
+    /* Card 1: Client Identity (y=66, h=86) */
+    int y = 66;
+    gfx_glass_card(g, 10, y, 300, 86, 16, wired);
+    if (cl) {
+        if (wired) {
+            gfx_icon_badge(g, 20, y + 20, 32, RGB(37, 99, 235), ICON_CHIP);
+        } else {
+            gfx_col_t ibg = is_guest ? teal_c : blue_c;
+            gfx_round_rect(g, 20, y + 20, 32, 32, 9, ibg, 45, ibg, 75);
+            gfx_icon_phone(g, 36, y + 36, is_guest ? RGB(94, 234, 212) : RGB(147, 197, 253));
+        }
+        const char *hn = cl->hostname[0] ? cl->hostname : (wired ? "有线终端" : "无线终端");
+        utf8_fit_px(buf, sizeof(buf), hn, FONT_UI, 15, 160);
+        gfx_text_vcenter(g, FONT_UI, 15, 62, y + 26, buf, th->txt_main, 255, ALIGN_LEFT);
+        snprintf(buf, sizeof(buf), "%s · %s", cl->ip[0] ? cl->ip : "--", cl->band[0] ? cl->band : "Wi-Fi");
+        utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 11, 180);
+        gfx_text_vcenter(g, FONT_UI, 11, 62, y + 48, buf, th->txt_sub, 240, ALIGN_LEFT);
+        if (is_guest) {
+            gfx_round_rect(g, 236, y + 17, 62, 18, 9, teal_c, th->is_light ? 34 : 50, teal_c, 150);
+            gfx_text_vcenter(g, FONT_UI, 10, 267, y + 26, "访客终端", teal_c, 255, ALIGN_CENTER);
+        } else if (wired) {
+            gfx_text_vcenter(g, FONT_UI, 11, 298, y + 26, "有线直连", blue_bc, 245, ALIGN_RIGHT);
+        } else {
+            snprintf(buf, sizeof(buf), "%d dBm", cl->signal_dbm);
+            gfx_text_vcenter(g, FONT_NUM, 11, 298, y + 26, buf, th->ok, 245, ALIGN_RIGHT);
+        }
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 15, 22, y + 28, "设备已离线", th->txt_muted, 245, ALIGN_LEFT);
+        gfx_text_vcenter(g, FONT_UI, 11, 22, y + 48, "仍可按 MAC 修改或清除策略", th->txt_muted, 220, ALIGN_LEFT);
+    }
+    snprintf(buf, sizeof(buf), "MAC  %s", mac);
+    gfx_text_vcenter(g, FONT_NUM, 11, 22, y + 70, buf, th->txt_muted, 230, ALIGN_LEFT);
+
+    /* Card 2: 3 Access Policies (y=160, h=186) */
+    y = 160;
+    gfx_glass_card(g, 10, y, 300, 186, 16, 0);
+
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 21, "禁止访问公司私网", th->txt_main, 255, ALIGN_LEFT);
+    if (is_guest) {
+        gfx_text_vcenter(g, FONT_UI, 10, 22, y + 41, "访客网络已默认与公司私网隔离", th->txt_muted, 220, ALIGN_LEFT);
+        gfx_round_rect(g, 244, y + 20, 54, 22, 11, teal_c, th->is_light ? 34 : 50, teal_c, 150);
+        gfx_text_vcenter(g, FONT_UI, 10, 271, y + 31, "已隔离", teal_c, 255, ALIGN_CENTER);
+    } else {
+        gfx_text_vcenter(g, FONT_UI, 10, 22, y + 41, "阻止该设备访问公司内网网段", th->txt_muted, 220, ALIGN_LEFT);
+        gfx_ios_switch_busy(g, 256, y + 20, 42, 22, no_corp, 0, now_ms);
+        gfx_hit_add(g, 10, y, 300, 62, ACT_CLI_NO_CORP, 0);
+    }
+
+    gfx_fill_rect(g, 22, y + 62, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 83, "绕过 OpenClash 代理", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 10, 22, y + 103, "强制直连 5G 出网，不经过代理分流", th->txt_muted, 220, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 82, 42, 22, oc_bypass, 0, now_ms);
+    gfx_hit_add(g, 10, y + 62, 300, 62, ACT_CLI_OC_BYPASS, 0);
+
+    gfx_fill_rect(g, 22, y + 124, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 145, "禁止该设备上网", blocked ? th->bad : th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 10, 22, y + 165, "阻断转发流量，无线终端立即断开", th->txt_muted, 220, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 144, 42, 22, blocked, 0, now_ms);
+    gfx_hit_add(g, 10, y + 124, 300, 62, ACT_CLI_BLOCK, 0);
+
+    /* Card 3: Per-Client Rate Limit (y=354, h=98) */
+    y = 354;
+    gfx_glass_card(g, 10, y, 300, 98, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 19, "单设备限速", th->txt_main, 255, ALIGN_LEFT);
+    static const int cl_vals[4] = { 0, 5, 15, 30 };
+    static const char *const cl_lbls[4] = { "不限速", "5M", "15M", "30M" };
+    for (int i = 0; i < 4; i++) {
+        int bx = 21 + i * 71;
+        int on = (lim == cl_vals[i]);
+        gfx_round_rect(g, bx, y + 34, 65, 32, 9,
+                       on ? blue_c : pill_bg, on ? 235 : pill_a,
+                       on ? blue_bc : pill_bg, on ? 140 : pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 11, bx + 32, y + 50, cl_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 32, 65, 36, ACT_CLI_LIMIT, i);
+    }
+    gfx_text_vcenter(g, FONT_UI, 10, 160, y + 81,
+                     "私网/代理/访客全程生效；主网硬件加速直连流除外",
+                     th->txt_muted, 215, ALIGN_CENTER);
+
+    /* Row 4: Reset & Kick (y=460, h=42) */
+    y = 460;
+    gfx_glass_card(g, 10, y, 146, 42, 13, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 83, y + 21, "恢复默认策略", th->txt_main, 250, ALIGN_CENTER);
+    gfx_hit_add(g, 10, y, 146, 42, ACT_CLI_RESET, 0);
+
+    gfx_glass_card(g, 164, y, 146, 42, 13, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 237, y + 21, "踢出 Wi-Fi",
+                     wired ? th->txt_muted : th->bad, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 164, y, 146, 42, ACT_CLI_KICK, 0);
+    return y + 52;
 }
 
 static int draw_sub_speedtest(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
@@ -7172,6 +7459,8 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_CORP_ROUTES: title = "静态路由"; rtag = "+ 新增"; ract = ACT_ROUTE_ADD; break;
     case SUB_CORP_DNS:    title = "内网 DNS"; rtag = "+ 新增"; ract = ACT_DNS_ADD; break;
     case SUB_WIFI_CFG:  title = "功率与国家地区"; break;
+    case SUB_WIFI_GUEST: title = "访客 Wi-Fi"; break;
+    case SUB_CLIENT_DETAIL: title = "终端控制"; break;
     case SUB_WIFI_CHAN:
         title = "信道探测";
         if (!s->chprobe_scanning && !ms_before(now_ms, s->chprobe_pend_until)) {
@@ -7241,6 +7530,8 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_CORP_ROUTES: end_y = draw_sub_corp_routes(g, s, now_ms, th); break;
     case SUB_CORP_DNS:    end_y = draw_sub_corp_dns(g, s, now_ms, th); break;
     case SUB_WIFI_CFG:  end_y = draw_sub_wifi_cfg(g, s, now_ms, th); break;
+    case SUB_WIFI_GUEST: end_y = draw_sub_wifi_guest(g, s, nv, now_ms, th); break;
+    case SUB_CLIENT_DETAIL: end_y = draw_sub_client_detail(g, s, nv, now_ms, th); break;
     case SUB_WIFI_CHAN: end_y = draw_sub_wifi_chan(g, s, nv, now_ms, th); break;
     case SUB_BATTERY:   end_y = draw_sub_battery(g, s, th); break;
     case SUB_CARRIERS:  end_y = draw_sub_carriers(g, s, th); break;
@@ -7311,19 +7602,28 @@ static void draw_lock_screen(gfx_ctx_t *g, const ui_nav_t *nv, const gfx_theme_t
 static void draw_qr_modal(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th)
 {
     char qr_str[160];
-    int btab = nv->wifi_band_tab;
-    int eb[3];
-    get_enabled_wifi_bands(s, eb, &btab);
-    state_wifi_band_qr(s, btab, qr_str, sizeof(qr_str));
+    const char *ssid;
+    const char *hint;
+    if (nv->qr_modal == 2) {
+        state_wifi_guest_qr(s, qr_str, sizeof(qr_str));
+        ssid = s->guest_ssid[0] ? s->guest_ssid : "U60Pro_Guest";
+        hint = "访客 Wi-Fi · 扫码直连";
+    } else {
+        int btab = nv->wifi_band_tab;
+        int eb[3];
+        get_enabled_wifi_bands(s, eb, &btab);
+        state_wifi_band_qr(s, btab, qr_str, sizeof(qr_str));
+        ssid = s->wf_ssid[btab][0] ? s->wf_ssid[btab] : s->primary_ssid;
+        hint = "使用相机扫码连接 · 点击空白处关闭";
+    }
 
     gfx_set_offset(g, 0, 0);
     gfx_reset_clip(g);
     gfx_fill_rect(g, 0, 0, GFX_W, GFX_H, RGB(4, 6, 12), 215);
     gfx_glass_card(g, 20, 68, 280, 344, 22, 1);
-    const char *ssid = s->wf_ssid[btab][0] ? s->wf_ssid[btab] : s->primary_ssid;
     gfx_text_vcenter(g, FONT_UI, 17, 160, 100, ssid, th->txt_main, 255, ALIGN_CENTER);
     gfx_qr(g, 52, 124, 216, qr_str);
-    gfx_text_vcenter(g, FONT_UI, 12, 160, 368, "使用相机扫码连接 · 点击空白处关闭", th->txt_sub, 240, ALIGN_CENTER);
+    gfx_text_vcenter(g, FONT_UI, 12, 160, 368, hint, th->txt_sub, 240, ALIGN_CENTER);
     gfx_hit_clear(g);
     gfx_hit_add(g, 0, 0, GFX_W, GFX_H, ACT_CLOSE_MODAL, 0);
 }
@@ -8111,6 +8411,8 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
             nv->parent_sub = SUB_CORP;
         } else if (nv->subpage == SUB_OPENCLASH && param == SUB_OC_CONFIGS) {
             nv->parent_sub = SUB_OPENCLASH;
+        } else if (nv->subpage == SUB_CLIENTS && param == SUB_CLIENT_DETAIL) {
+            nv->parent_sub = SUB_CLIENTS;
         } else if (nv->subpage == SUB_NONE) {
             nv->parent_sub = SUB_NONE;
         }
@@ -8248,7 +8550,7 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         nv->shade_anim = -1;
         break;
     case ACT_QR_MODAL:
-        nv->qr_modal = 1;
+        nv->qr_modal = (param == 2) ? 2 : 1;
         break;
     case ACT_CLOSE_MODAL:
         nv->qr_modal = 0;
@@ -8984,6 +9286,103 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         show_toast(nv, "已恢复默认参数", now_ms);
         break;
     }
+    case ACT_GUEST_TOGGLE: {
+        int next = !s->guest_enabled;
+        state_act_guest_toggle(s, next, now_ms);
+        show_toast(nv, next ? "正在开启访客 Wi-Fi" : "正在关闭访客 Wi-Fi", now_ms);
+        break;
+    }
+    case ACT_GUEST_BAND: {
+        state_act_guest_set_kv(s, "BAND", param ? "5g" : "2g", now_ms);
+        break;
+    }
+    case ACT_GUEST_LIMIT: {
+        static const char *const gl_strs[4] = { "0", "5", "15", "30" };
+        if (param >= 0 && param < 4)
+            state_act_guest_set_kv(s, "LIMIT_MBPS", gl_strs[param], now_ms);
+        break;
+    }
+    case ACT_GUEST_ISOLATE: {
+        state_act_guest_set_kv(s, "ISOLATE", s->guest_isolate ? "0" : "1", now_ms);
+        break;
+    }
+    case ACT_GUEST_PROXY: {
+        int next = !s->guest_allow_proxy;
+        state_act_guest_set_kv(s, "ALLOW_PROXY", next ? "1" : "0", now_ms);
+        show_toast(nv, next ? "已允许访客使用代理" : "已切换访客直连 5G", now_ms);
+        break;
+    }
+    case ACT_GUEST_REGEN_KEY: {
+        state_act_guest_regen_key(s, now_ms);
+        show_toast(nv, "已生成新访客密码", now_ms);
+        break;
+    }
+    case ACT_GUEST_REVEAL: {
+        nv->guest_reveal_key = !nv->guest_reveal_key;
+        break;
+    }
+    case ACT_CLI_OPEN: {
+        if (param >= 0 && param < s->client_n && s->clients[param].mac[0]) {
+            snprintf(nv->cli_sel_mac, sizeof(nv->cli_sel_mac), "%s", s->clients[param].mac);
+            nv->parent_sub = SUB_CLIENTS;
+            nv->subpage = SUB_CLIENT_DETAIL;
+            nv->scroll_y = 0;
+        }
+        break;
+    }
+    case ACT_CLI_NO_CORP: {
+        const u60_client_t *cl = find_sel_client(s, nv);
+        if (cl && cl->is_guest) {
+            show_toast(nv, "访客终端已默认隔离", now_ms);
+        } else if (nv->cli_sel_mac[0]) {
+            int next = cl ? !cl->no_corp : 1;
+            state_act_client_set(s, nv->cli_sel_mac, "no_corp", next, now_ms);
+        }
+        break;
+    }
+    case ACT_CLI_OC_BYPASS: {
+        const u60_client_t *cl = find_sel_client(s, nv);
+        if (nv->cli_sel_mac[0]) {
+            int next = cl ? !cl->oc_bypass : 1;
+            state_act_client_set(s, nv->cli_sel_mac, "oc_bypass", next, now_ms);
+        }
+        break;
+    }
+    case ACT_CLI_BLOCK: {
+        const u60_client_t *cl = find_sel_client(s, nv);
+        if (nv->cli_sel_mac[0]) {
+            int next = cl ? !cl->blocked : 1;
+            state_act_client_set(s, nv->cli_sel_mac, "blocked", next, now_ms);
+            if (next && cl && cl->wired)
+                show_toast(nv, "有线设备已阻断转发", now_ms);
+            else
+                show_toast(nv, next ? "已禁止该设备上网" : "已恢复该设备上网", now_ms);
+        }
+        break;
+    }
+    case ACT_CLI_LIMIT: {
+        static const int cl_vals[4] = { 0, 5, 15, 30 };
+        if (param >= 0 && param < 4 && nv->cli_sel_mac[0])
+            state_act_client_set(s, nv->cli_sel_mac, "limit_mbps", cl_vals[param], now_ms);
+        break;
+    }
+    case ACT_CLI_RESET: {
+        if (nv->cli_sel_mac[0]) {
+            state_act_client_reset(s, nv->cli_sel_mac, now_ms);
+            show_toast(nv, "已恢复默认策略", now_ms);
+        }
+        break;
+    }
+    case ACT_CLI_KICK: {
+        const u60_client_t *cl = find_sel_client(s, nv);
+        if (cl && cl->wired) {
+            show_toast(nv, "有线设备不支持无线踢出", now_ms);
+        } else if (nv->cli_sel_mac[0]) {
+            state_act_client_kick(s, nv->cli_sel_mac, now_ms);
+            show_toast(nv, "已发送踢出指令", now_ms);
+        }
+        break;
+    }
     case ACT_SPEEDTEST_TOGGLE:
         state_act_speedtest_toggle(s, now_ms);
         break;
@@ -9587,6 +9986,8 @@ int main(int argc, char **argv)
             }
             nv.scroll_y = dump_scroll > 0 ? dump_scroll : 0;
             if (nv.subpage == SUB_BANDLOCK) seed_band_masks(&nv, &st);
+            if (nv.subpage == SUB_CLIENT_DETAIL && !nv.cli_sel_mac[0] && st.client_n > 1)
+                snprintf(nv.cli_sel_mac, sizeof(nv.cli_sel_mac), "%s", st.clients[1].mac);
             if (dump_page == 29) {
                 st.plmn_n = 0;
                 nv.plmn_manual_tab = 0;
@@ -9869,6 +10270,12 @@ int main(int argc, char **argv)
                 int warmer_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
                                          ((nv.page == 5 && nv.subpage == SUB_NONE) || nv.subpage == SUB_WARMER || nv.subpage == SUB_TOOLS);
                 state_warmer_tick(&st, warmer_view_active, 1, now);
+                int guest_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
+                                        ((nv.page == 2 && nv.subpage == SUB_NONE) || nv.subpage == SUB_WIFI_GUEST);
+                state_guest_tick(&st, guest_view_active, 1, now);
+                int clipol_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
+                                         (nv.subpage == SUB_CLIENTS || nv.subpage == SUB_CLIENT_DETAIL);
+                state_client_pol_tick(&st, clipol_view_active, 1, now);
             }
             if (nv.toast[0] && !ms_before(now, nv.toast_until)) {
                 nv.toast[0] = 0;

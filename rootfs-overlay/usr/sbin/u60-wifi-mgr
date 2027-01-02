@@ -421,6 +421,7 @@ function load_cfg() {
 	let r5 = ctx.get_all('u60_wifi', 'radio_5g') || {};
 	let r6 = ctx.get_all('u60_wifi', 'radio_6g') || {};
 	let rp = ctx.get_all('u60_wifi', 'repeater') || {};
+	let gs = ctx.get_all('u60_wifi', 'guest') || {};
 	let idle_raw = g.idle_off_min;
 	let idle_off_min = (idle_raw != null && idle_raw != '') ? int(idle_raw) : 10;
 	if (idle_off_min < 0) idle_off_min = 0;
@@ -474,20 +475,33 @@ function load_cfg() {
 				pwr_type: int(r6.pwr_type || 0),
 				hidden: (r6.hidden ?? '0') == '1'
 			}
+		},
+		guest: {
+			enabled: (gs.enabled ?? '0') == '1',
+			band: (gs.band == '2g') ? '2g' : '5g',
+			ssid: gs.ssid || 'U60Pro_Guest',
+			key: gs.key || '88888888',
+			encryption: (gs.encryption == 'none' || gs.encryption == 'psk2' || gs.encryption == 'sae-mixed') ? gs.encryption : 'sae-mixed',
+			isolate: (gs.isolate ?? '1') != '0',
+			allow_proxy: (gs.allow_proxy ?? '0') == '1',
+			limit_mbps: int(gs.limit_mbps || 0)
 		}
 	};
 }
 
-function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) {
-	let safe_ssid = replace('' + (r.ssid || 'ZTE_U60Pro'), /[\r\n]+/g, '');
-	let safe_key  = replace('' + (r.key || '12345678'), /[\r\n]+/g, '');
+function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on, guest_opts) {
+	let eff_ssid = guest_opts ? guest_opts.ssid : r.ssid;
+	let eff_key  = guest_opts ? guest_opts.key : r.key;
+	let eff_br   = guest_opts ? (guest_opts.bridge || 'br-guest') : 'br-lan';
+	let safe_ssid = replace('' + (eff_ssid || 'ZTE_U60Pro'), /[\r\n]+/g, '');
+	let safe_key  = replace('' + (eff_key || '12345678'), /[\r\n]+/g, '');
 	let lines = [
 		`driver=nl80211`,
 		`interface=${iface}`,
-		`bridge=br-lan`,
+		`bridge=${eff_br}`,
 		`ctrl_interface=/var/run/hostapd`,
 		`ssid=${safe_ssid}`,
-		`ignore_broadcast_ssid=${r.hidden ? 1 : 0}`,
+		`ignore_broadcast_ssid=${(!guest_opts && r.hidden) ? 1 : 0}`,
 		`wmm_enabled=1`,
 		`utf8_ssid=1`,
 		`dtim_period=1`,
@@ -623,7 +637,8 @@ function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on) 
 		}
 	}
 
-	let enc = (band == '6g') ? 'sae' : (r.encryption || 'sae-mixed');
+	if (guest_opts && guest_opts.isolate) push(lines, 'ap_isolate=1');
+	let enc = (band == '6g') ? 'sae' : ((guest_opts ? guest_opts.encryption : r.encryption) || 'sae-mixed');
 	if (enc == 'none' && band != '6g') {
 		push(lines, 'wpa=0', 'beacon_prot=0');
 	} else if (enc == 'sae') {
@@ -1429,9 +1444,25 @@ function generate_runtime_configs() {
 		fs.writefile(`${HAPD_DIR}/wlan2.conf`, build_hapd_conf('wlan2', slot2, cfg.radios[slot2], cfg.country_code, dual_radio, hbs_5g_6g, rep_on));
 		fs.writefile(`${HAPD_DIR}/wlan2.meta`, sprintf('%J\n', { band: slot2, txpower: cfg.radios[slot2].txpower, country: cfg.country_code }));
 	}
+	let guest_if = null, guest_band = null;
+	if (cfg.guest && cfg.guest.enabled && !rep_on && !cfg.idle_sleeping) {
+		if (cfg.guest.band == '2g') {
+			if (slot0 == '2g') { guest_if = 'wlan1'; guest_band = '2g'; }
+			else if (slot2 == '5g' || slot0 == '5g') { guest_if = 'wlan3'; guest_band = '5g'; }
+			else { guest_if = 'wlan1'; guest_band = '2g'; }
+		} else {
+			if (slot2 == '5g' || slot0 == '5g') { guest_if = 'wlan3'; guest_band = '5g'; }
+			else if (slot0 == '2g' && slot2 == '6g') { guest_if = 'wlan1'; guest_band = '2g'; }
+			else { guest_if = 'wlan3'; guest_band = '5g'; }
+		}
+		let base_r = cfg.radios[guest_band];
+		let g_opts = { ssid: cfg.guest.ssid, key: cfg.guest.key, encryption: cfg.guest.encryption, isolate: cfg.guest.isolate, bridge: 'br-guest' };
+		fs.writefile(`${HAPD_DIR}/${guest_if}.conf`, build_hapd_conf(guest_if, guest_band, base_r, cfg.country_code, true, hbs_5g_6g, false, g_opts));
+		fs.writefile(`${HAPD_DIR}/${guest_if}.meta`, sprintf('%J\n', { band: guest_band, txpower: base_r.txpower, country: cfg.country_code, guest: true, bridge: 'br-guest' }));
+	}
 
 	write_wifi_qr(cfg);
-	return { cfg, active_bands, slot0, slot2, repeater_active: rep_on };
+	return { cfg, active_bands, slot0, slot2, guest_if, guest_band, repeater_active: rep_on };
 }
 
 function try_read_cached_status(ui_active, force_fresh, force_sta) {
@@ -1508,7 +1539,9 @@ function get_live_status(opts) {
 	let wifi_sta_total = 0;
 	let oldest_sta_mono = mono_now;
 	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
-	for (let ifn in ['wlan0', 'wlan2']) {
+	let guest_active = false, guest_live_if = '', guest_cli_cnt = 0;
+	for (let ifn in ['wlan0', 'wlan2', 'wlan1', 'wlan3']) {
+		let is_guest_if = (ifn == 'wlan1' || ifn == 'wlan3');
 		let li = live_ifaces[ifn];
 		if (!li || li.type != 'AP') {
 			if (scache.ifaces[ifn] && int(scache.ifaces[ifn].num_sta || 0) != 0) {
@@ -1542,6 +1575,8 @@ function get_live_status(opts) {
 		}
 		if (!li.up) continue;
 		let band = (li.freq_mhz >= 5925) ? '6G' : ((li.freq_mhz >= 5000) ? '5G' : '2.4G');
+		let c_band = is_guest_if ? ((ifn == 'wlan3') ? '访客 5G' : '访客 2.4G') : band;
+		if (is_guest_if && li.hapd_state == 'ENABLED') { guest_active = true; guest_live_if = ifn; }
 		let nm = match(hst, /(^|\n)num_sta\[0\]=(\d+)/);
 		let num_sta = nm ? int(nm[2]) : -1;
 		if (li.hapd_state == 'DFS' || num_sta == 0) {
@@ -1569,10 +1604,12 @@ function get_live_status(opts) {
 				if (!cc || !cc.mac) continue;
 				let mac = lc(cc.mac);
 				let ls = leases[mac] || {};
+				if (is_guest_if) guest_cli_cnt++;
 				let item = {
 					mac,
 					iface: ifn,
-					band,
+					band: c_band,
+					guest: is_guest_if,
 					wired: false,
 					ip: ls.ip || cc.ip || '',
 					hostname: ls.hostname || cc.hostname || '',
@@ -1595,6 +1632,7 @@ function get_live_status(opts) {
 				cur_c.rate_mbps = int(((cur_c.tx_mbps > cur_c.rx_mbps) ? cur_c.tx_mbps : cur_c.rx_mbps) + 0.5);
 				wifi_macs[cur_c.mac] = true;
 				wifi_sta_total++;
+				if (is_guest_if) guest_cli_cnt++;
 				push(if_clients, cur_c);
 				push(clients, cur_c);
 				cur_c = null;
@@ -1606,7 +1644,7 @@ function get_live_status(opts) {
 					flush_sta();
 					let mac = lc(sline);
 					let ls = leases[mac] || {};
-					cur_c = { mac, iface: ifn, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
+					cur_c = { mac, iface: ifn, band: c_band, guest: is_guest_if, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
 				} else if (cur_c) {
 					if ((m = match(sline, /^signal=(-?\d+)/))) {
 						let sv = int(m[1]);
@@ -1635,7 +1673,7 @@ function get_live_status(opts) {
 						flush_sta();
 						let mac = lc(m[1]);
 						let ls = leases[mac] || {};
-						cur_c = { mac, iface: ifn, band, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
+						cur_c = { mac, iface: ifn, band: c_band, guest: is_guest_if, wired: false, ip: ls.ip || '', hostname: ls.hostname || '', signal_dbm: -60, tx_mbps: 0, rx_mbps: 0, rate_mbps: 0 };
 					} else if (cur_c) {
 						if ((m = match(line, /^\s*signal:\s+(-?\d+)/))) cur_c.signal_dbm = int(m[1]);
 						else if ((m = match(line, /^\s*tx bitrate:\s+([0-9.]+)/))) cur_c.tx_mbps = +m[1];
@@ -1855,6 +1893,7 @@ function get_live_status(opts) {
 		cfg.radios[b].live = null;
 	}
 	for (let ifn in keys(live_ifaces)) {
+		if (ifn == 'wlan1' || ifn == 'wlan3') continue;
 		let li = live_ifaces[ifn];
 		if (!li.up || li.type != 'AP') continue;
 		let b = (li.freq_mhz >= 5925) ? '6g' : ((li.freq_mhz >= 5000) ? '5g' : '2g');
@@ -1888,6 +1927,21 @@ function get_live_status(opts) {
 		usb_protocol: active_usb_proto,
 		repeater: rep_live,
 		radios: cfg.radios,
+		guest: {
+			enabled: cfg.guest.enabled,
+			active: guest_active,
+			paused_by_wisp: !!(cfg.guest.enabled && rep_live.enabled && length(rep_live.cfg_ssid || '') > 0),
+			iface: guest_live_if,
+			band: cfg.guest.band,
+			ssid: cfg.guest.ssid,
+			key: cfg.guest.key,
+			encryption: cfg.guest.encryption,
+			isolate: cfg.guest.isolate,
+			allow_proxy: cfg.guest.allow_proxy,
+			limit_mbps: cfg.guest.limit_mbps,
+			client_count: guest_cli_cnt,
+			subnet: '192.168.168.1/24'
+		},
 		clients,
 		_mono_ts: mono_now,
 		_sta_mono_ts: (wifi_sta_total > 0) ? oldest_sta_mono : mono_now,
@@ -1959,6 +2013,7 @@ function apply_wifi() {
 		sh_rc(`iw phy ${phy} interface add wlan2 type __ap`);
 	}
 	let res = generate_runtime_configs();
+	if (res.cfg.guest && res.cfg.guest.enabled) sh_rc('[ -x /usr/libexec/u60-guest-ctl ] && /usr/libexec/u60-guest-ctl ensure-net');
 	sync_wan_firewall(res.repeater_active);
 	// Switch WCN7851 self-managed phy#0 regulatory domain BEFORE stopping hostapd (fast <250ms path),
 	// and verify/re-apply via SIOCDEVPRIVATE+1 fallback if hostapd was already stopped.
@@ -2007,12 +2062,13 @@ function apply_wifi() {
 			sh_rc(`ip link set dev ${eif} master br-lan; ip link set dev ${eif} up`);
 	}
 	const HAPD_CLI = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli';
-	for (let ifn in ['wlan0', 'wlan2']) {
+	for (let ifn in ['wlan0', 'wlan2', 'wlan1', 'wlan3']) {
 		let mtxt = fs.readfile(`${HAPD_DIR}/${ifn}.meta`);
 		if (mtxt) {
 			let meta = safe_json(mtxt, null);
+			let br = (meta && meta.bridge) ? meta.bridge : ((ifn == 'wlan1' || ifn == 'wlan3') ? 'br-guest' : 'br-lan');
 			if (fs.access(`/sys/class/net/${ifn}`)) {
-				sh_rc(`ip link set dev ${ifn} master br-lan`);
+				sh_rc(`ip link set dev ${ifn} master ${br}`);
 			}
 			if (meta && meta.txpower > 0) {
 				let mbm = clamp_txpower(meta.txpower) * 100;
@@ -2031,6 +2087,7 @@ function apply_wifi() {
 
 	// Auto-sync onboard NFC tap-to-connect tag if NFC is enabled
 	sync_nfc_tag(res.cfg);
+	sh_rc('[ -x /usr/libexec/u60-client-ctl ] && /usr/libexec/u60-client-ctl apply');
 	sh_rc('[ -x /usr/libexec/u60-perf-tune.sh ] && /usr/libexec/u60-perf-tune.sh runtime');
 	sh_rc('[ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && pidof clash clash_meta mihomo >/dev/null 2>&1 && /etc/openclash/custom/openclash_custom_firewall_rules.sh');
 

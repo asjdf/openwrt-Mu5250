@@ -1,0 +1,339 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# u60-guest-ctl: Isolated Guest Wi-Fi network, DHCP, firewall, and status controller
+set -u
+
+ACTION="${1:-status}"
+OUT="/tmp/u60-scr-guest.json"
+LOCK="/tmp/u60-guest-ctl.lock"
+NET_LOCK="/tmp/u60-guest-net.lock"
+HCLI="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli"
+
+json_esc() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\r\n'
+}
+
+load_uci() {
+	G_EN="$(uci -q get u60_wifi.guest.enabled 2>/dev/null || echo 0)"
+	G_BAND="$(uci -q get u60_wifi.guest.band 2>/dev/null || echo 5g)"
+	G_SSID="$(uci -q get u60_wifi.guest.ssid 2>/dev/null || echo U60Pro_Guest)"
+	G_KEY="$(uci -q get u60_wifi.guest.key 2>/dev/null || echo 88888888)"
+	G_ENC="$(uci -q get u60_wifi.guest.encryption 2>/dev/null || echo sae-mixed)"
+	G_ISO="$(uci -q get u60_wifi.guest.isolate 2>/dev/null || echo 1)"
+	G_PROXY="$(uci -q get u60_wifi.guest.allow_proxy 2>/dev/null || echo 0)"
+	G_LIMIT="$(uci -q get u60_wifi.guest.limit_mbps 2>/dev/null || echo 0)"
+	REP_EN="$(uci -q get u60_wifi.repeater.enabled 2>/dev/null || echo 0)"
+	REP_SSID="$(uci -q get u60_wifi.repeater.ssid 2>/dev/null || :)"
+
+	[ "$G_EN" = "1" ] || G_EN=0
+	case "$G_BAND" in 2g|5g) ;; *) G_BAND="5g" ;; esac
+	[ -n "$G_SSID" ] || G_SSID="U60Pro_Guest"
+	case "$G_ENC" in none|psk2|sae-mixed) ;; *) G_ENC="sae-mixed" ;; esac
+	[ "$G_ISO" = "0" ] || G_ISO=1
+	[ "$G_PROXY" = "1" ] || G_PROXY=0
+	case "$G_LIMIT" in 0|5|15|30) ;; *) G_LIMIT=0 ;; esac
+	[ "$REP_EN" = "1" ] && [ -n "$REP_SSID" ] && WISP_ACTIVE=1 || WISP_ACTIVE=0
+}
+
+ensure_guest_uci_section() {
+	if ! uci -q get u60_wifi.guest >/dev/null 2>&1; then
+		uci -q batch <<'EOF_G'
+set u60_wifi.guest=guest
+set u60_wifi.guest.enabled='0'
+set u60_wifi.guest.band='5g'
+set u60_wifi.guest.ssid='U60Pro_Guest'
+set u60_wifi.guest.key='88888888'
+set u60_wifi.guest.encryption='sae-mixed'
+set u60_wifi.guest.isolate='1'
+set u60_wifi.guest.allow_proxy='0'
+set u60_wifi.guest.limit_mbps='0'
+commit u60_wifi
+EOF_G
+	fi
+}
+
+sync_dhcp_dns_opt() {
+	_chg=0
+	_cur_opt="$(uci -q get dhcp.guest.dhcp_option 2>/dev/null || :)"
+	if [ "$G_PROXY" = "1" ]; then
+		if [ -n "$_cur_opt" ]; then
+			uci -q delete dhcp.guest.dhcp_option 2>/dev/null && _chg=1
+		fi
+	else
+		if [ "$_cur_opt" != "6,223.5.5.5,119.29.29.29" ]; then
+			uci -q delete dhcp.guest.dhcp_option 2>/dev/null || :
+			uci -q add_list dhcp.guest.dhcp_option='6,223.5.5.5,119.29.29.29' && _chg=1
+		fi
+	fi
+	if [ "$_chg" = "1" ]; then
+		uci -q commit dhcp 2>/dev/null || :
+		[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || :
+	fi
+}
+
+ensure_net() {
+	load_uci
+	_n_chg=0
+	_d_chg=0
+	_f_chg=0
+
+	if [ "$(uci -q get network.br_guest.type 2>/dev/null || :)" != "bridge" ]; then
+		uci -q batch <<'EOF_N1'
+set network.br_guest=device
+set network.br_guest.name='br-guest'
+set network.br_guest.type='bridge'
+set network.br_guest.bridge_empty='1'
+EOF_N1
+		_n_chg=1
+	fi
+	if [ "$(uci -q get network.guest.ipaddr 2>/dev/null || :)" != "192.168.168.1" ]; then
+		uci -q batch <<'EOF_N2'
+set network.guest=interface
+set network.guest.device='br-guest'
+set network.guest.proto='static'
+set network.guest.ipaddr='192.168.168.1'
+set network.guest.netmask='255.255.255.0'
+delete network.guest.ip6assign
+EOF_N2
+		_n_chg=1
+	fi
+
+	if [ "$(uci -q get dhcp.guest.interface 2>/dev/null || :)" != "guest" ] || \
+	   [ "$(uci -q get dhcp.guest.ra 2>/dev/null || :)" != "disabled" ]; then
+		uci -q batch <<'EOF_D'
+set dhcp.guest=dhcp
+set dhcp.guest.interface='guest'
+set dhcp.guest.start='100'
+set dhcp.guest.limit='150'
+set dhcp.guest.leasetime='2h'
+set dhcp.guest.dhcpv4='server'
+set dhcp.guest.dhcpv6='disabled'
+set dhcp.guest.ra='disabled'
+EOF_D
+		_d_chg=1
+	fi
+	_cur_opt="$(uci -q get dhcp.guest.dhcp_option 2>/dev/null || :)"
+	if [ "$G_PROXY" = "1" ]; then
+		[ -n "$_cur_opt" ] && uci -q delete dhcp.guest.dhcp_option && _d_chg=1
+	elif [ "$_cur_opt" != "6,223.5.5.5,119.29.29.29" ]; then
+		uci -q delete dhcp.guest.dhcp_option 2>/dev/null || :
+		uci -q add_list dhcp.guest.dhcp_option='6,223.5.5.5,119.29.29.29' && _d_chg=1
+	fi
+
+	if [ "$(uci -q get firewall.guest.name 2>/dev/null || :)" != "guest" ] || \
+	   [ "$(uci -q get firewall.guest.input 2>/dev/null || :)" != "REJECT" ] || \
+	   [ "$(uci -q get firewall.guest.forward 2>/dev/null || :)" != "REJECT" ]; then
+		uci -q batch <<'EOF_F'
+set firewall.guest=zone
+set firewall.guest.name='guest'
+set firewall.guest.network='guest'
+set firewall.guest.input='REJECT'
+set firewall.guest.output='ACCEPT'
+set firewall.guest.forward='REJECT'
+set firewall.guest_to_wan=forwarding
+set firewall.guest_to_wan.src='guest'
+set firewall.guest_to_wan.dest='wan'
+set firewall.guest_allow_dhcp=rule
+set firewall.guest_allow_dhcp.name='Allow-Guest-DHCP'
+set firewall.guest_allow_dhcp.src='guest'
+set firewall.guest_allow_dhcp.proto='udp'
+set firewall.guest_allow_dhcp.dest_port='67'
+set firewall.guest_allow_dhcp.target='ACCEPT'
+set firewall.guest_allow_dhcp.family='ipv4'
+set firewall.guest_allow_dns=rule
+set firewall.guest_allow_dns.name='Allow-Guest-DNS'
+set firewall.guest_allow_dns.src='guest'
+set firewall.guest_allow_dns.proto='tcp udp'
+set firewall.guest_allow_dns.dest_port='53'
+set firewall.guest_allow_dns.target='ACCEPT'
+set firewall.guest_allow_dns.family='ipv4'
+EOF_F
+		_f_chg=1
+	fi
+
+	if [ "$_n_chg" = "1" ]; then
+		uci -q commit network 2>/dev/null || :
+		if command -v ubus >/dev/null 2>&1; then
+			ubus call network reload >/dev/null 2>&1 || :
+		fi
+	fi
+	if [ ! -d /sys/class/net/br-guest ]; then
+		ip link add name br-guest type bridge 2>/dev/null || :
+	fi
+	if ! ip -4 addr show dev br-guest 2>/dev/null | grep -q '192.168.168.1/24'; then
+		ip addr add 192.168.168.1/24 dev br-guest 2>/dev/null || :
+	fi
+	ip link set dev br-guest up 2>/dev/null || :
+
+	if [ "$_d_chg" = "1" ]; then
+		uci -q commit dhcp 2>/dev/null || :
+		[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq reload >/dev/null 2>&1 || :
+	fi
+	if [ "$_f_chg" = "1" ]; then
+		uci -q commit firewall 2>/dev/null || :
+		[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1 || :
+	fi
+}
+
+refresh_oc_fw() {
+	if [ -x /etc/openclash/custom/openclash_custom_firewall_rules.sh ] && \
+	   pidof clash clash_meta mihomo >/dev/null 2>&1; then
+		/etc/openclash/custom/openclash_custom_firewall_rules.sh --no-sync >/dev/null 2>&1 || :
+	fi
+}
+
+write_status() {
+	load_uci
+	_active=0
+	_iface=""
+	_ccnt=0
+	_paused=0
+	if [ "$G_EN" = "1" ] && [ "$WISP_ACTIVE" = "1" ]; then
+		_paused=1
+	fi
+	for _ifn in wlan3 wlan1; do
+		if [ -e "/var/run/hostapd/${_ifn}" ]; then
+			# shellcheck disable=SC2086
+			_st="$($HCLI -p /var/run/hostapd -i "$_ifn" status 2>/dev/null || :)"
+			case "$_st" in
+				*"state=ENABLED"*)
+					_active=1
+					_iface="$_ifn"
+					_n="$(printf '%s\n' "$_st" | sed -n 's/^num_sta\[0\]=\([0-9]*\).*/\1/p' | head -n 1)"
+					case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+					_ccnt=$((_ccnt + _n))
+					;;
+			esac
+		fi
+	done
+	_now="$(date +%s 2>/dev/null || echo 0)"
+	_json="$(printf '{"enabled":%d,"active":%d,"paused_by_wisp":%d,"iface":"%s","band":"%s","ssid":"%s","key":"%s","encryption":"%s","isolate":%d,"allow_proxy":%d,"limit_mbps":%d,"client_count":%d,"subnet":"192.168.168.1/24","ts":%d}' \
+		"$G_EN" "$_active" "$_paused" "$_iface" "$G_BAND" \
+		"$(json_esc "$G_SSID")" "$(json_esc "$G_KEY")" "$G_ENC" \
+		"$G_ISO" "$G_PROXY" "$G_LIMIT" "$_ccnt" "$_now")"
+	printf '%s\n' "$_json" > "${OUT}.tmp.$$" && mv -f "${OUT}.tmp.$$" "$OUT"
+	printf '%s\n' "$_json"
+}
+
+gen_key() {
+	_raw="$(tr -dc '23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz' < /dev/urandom 2>/dev/null | head -c 8)"
+	[ "${#_raw}" -eq 8 ] || _raw="$(date +%s | tail -c 9 | head -c 8)"
+	printf '%s' "$_raw"
+}
+
+trigger_wifi_apply_bg() {
+	exec 9>&- 2>/dev/null || :
+	(/usr/sbin/u60-wifi-mgr apply >/dev/null 2>&1) </dev/null >/dev/null 2>&1 9>&- &
+}
+
+ensure_guest_uci_section
+
+case "$ACTION" in
+	status)
+		write_status
+		;;
+	ensure-net)
+		exec 9>"$NET_LOCK"; flock -w 10 9 || exit 0
+		ensure_net
+		write_status >/dev/null
+		;;
+	boot-apply)
+		exec 9>"$LOCK"; flock -w 10 9 || exit 0
+		load_uci
+		if [ "$G_EN" = "1" ]; then
+			ensure_net
+		fi
+		write_status >/dev/null
+		;;
+	toggle)
+		exec 9>"$LOCK"; flock -w 10 9 || exit 0
+		_val="${2:-0}"
+		[ "$_val" = "1" ] || _val=0
+		uci -q set "u60_wifi.guest.enabled=${_val}"
+		uci -q commit u60_wifi
+		if [ "$_val" = "1" ]; then
+			ensure_net
+		fi
+		[ -x /usr/libexec/u60-client-ctl ] && /usr/libexec/u60-client-ctl apply >/dev/null 2>&1 || :
+		refresh_oc_fw
+		write_status
+		trigger_wifi_apply_bg
+		;;
+	set-kv)
+		exec 9>"$LOCK"; flock -w 10 9 || exit 0
+		load_uci
+		_k="${2:-}"
+		_v="${3:-}"
+		_need_wifi=0
+		case "$_k" in
+			BAND)
+				case "$_v" in 2g|5g) uci -q set "u60_wifi.guest.band=$_v"; _need_wifi=1 ;; esac
+				;;
+			ISOLATE)
+				[ "$_v" = "0" ] || _v=1
+				uci -q set "u60_wifi.guest.isolate=$_v"
+				_need_wifi=1
+				;;
+			ALLOW_PROXY)
+				[ "$_v" = "1" ] || _v=0
+				uci -q set "u60_wifi.guest.allow_proxy=$_v"
+				uci -q commit u60_wifi
+				load_uci
+				[ -n "$(uci -q get dhcp.guest.interface 2>/dev/null || :)" ] && sync_dhcp_dns_opt
+				[ -x /usr/libexec/u60-client-ctl ] && /usr/libexec/u60-client-ctl apply >/dev/null 2>&1 || :
+				refresh_oc_fw
+				write_status
+				exit 0
+				;;
+			LIMIT_MBPS)
+				case "$_v" in 0|5|15|30) uci -q set "u60_wifi.guest.limit_mbps=$_v" ;; *) exit 1 ;; esac
+				uci -q commit u60_wifi
+				[ -x /usr/libexec/u60-client-ctl ] && /usr/libexec/u60-client-ctl apply >/dev/null 2>&1 || :
+				write_status
+				exit 0
+				;;
+			SSID)
+				_cs="$(printf '%s' "$_v" | tr -d '\r\n' | cut -c1-32)"
+				[ -n "$_cs" ] || exit 1
+				uci -q set "u60_wifi.guest.ssid=$_cs"
+				_need_wifi=1
+				;;
+			KEY)
+				_ck="$(printf '%s' "$_v" | tr -d '\r\n' | cut -c1-63)"
+				if [ "$G_ENC" != "none" ] && [ "${#_ck}" -lt 8 ]; then
+					exit 1
+				fi
+				uci -q set "u60_wifi.guest.key=$_ck"
+				_need_wifi=1
+				;;
+			ENCRYPTION)
+				case "$_v" in none|psk2|sae-mixed) uci -q set "u60_wifi.guest.encryption=$_v"; _need_wifi=1 ;; *) exit 1 ;; esac
+				;;
+			*)
+				echo "unknown key: $_k" >&2
+				exit 1
+				;;
+		esac
+		uci -q commit u60_wifi
+		load_uci
+		write_status
+		if [ "$_need_wifi" = "1" ] && [ "$G_EN" = "1" ]; then
+			trigger_wifi_apply_bg
+		fi
+		;;
+	regen-key)
+		exec 9>"$LOCK"; flock -w 10 9 || exit 0
+		_nk="$(gen_key)"
+		uci -q set "u60_wifi.guest.key=$_nk"
+		uci -q commit u60_wifi
+		load_uci
+		write_status
+		if [ "$G_EN" = "1" ]; then
+			trigger_wifi_apply_bg
+		fi
+		;;
+	*)
+		echo "usage: $0 {status|ensure-net|boot-apply|toggle <1|0>|set-kv <KEY> <VAL>|regen-key}" >&2
+		exit 1
+		;;
+esac

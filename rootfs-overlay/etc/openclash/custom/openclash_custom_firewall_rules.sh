@@ -46,6 +46,10 @@ enable_v6_udp_proxy="$(uci -q get openclash.config.enable_v6_udp_proxy || echo 1
 enable_redirect_dns="$(uci -q get openclash.config.enable_redirect_dns || echo 1)"
 router_self_proxy="$(uci -q get openclash.config.router_self_proxy || echo 1)"
 wisp_enabled="$(uci -q get u60_wifi.repeater.enabled || echo 0)"
+guest_allow_proxy="$(uci -q get u60_wifi.guest.allow_proxy || echo 0)"
+nft add set inet fw4 u60_cli_oc_bypass_mac '{ type ether_addr; }' 2>/dev/null || true
+nft add set inet fw4 u60_cli_oc_bypass_ip '{ type ipv4_addr; }' 2>/dev/null || true
+[ -x /usr/libexec/u60-client-ctl ] && /usr/libexec/u60-client-ctl sync-oc-bypass >/dev/null 2>&1 || true
 
 # 1. Ensure IPv4 policy routing rule & local table 354 exist for fwmark 0x162
 ip rule list | grep -q "lookup $PROXY_ROUTE_TABLE" || ip rule add fwmark "$PROXY_FWMARK" table "$PROXY_ROUTE_TABLE" 2>/dev/null
@@ -57,9 +61,16 @@ for h in $(nft -a list chain inet fw4 dstnat 2>/dev/null | awk '/jump openclash 
    nft delete rule inet fw4 dstnat handle "$h" 2>/dev/null || true
 done
 nft flush chain inet fw4 openclash 2>/dev/null || true
-for h in $(nft -a list chain inet fw4 dstnat 2>/dev/null | awk '/OpenClash Skip (WAN|WISP WAN) DNS Hijack/ {print $NF}'); do
+for h in $(nft -a list chain inet fw4 dstnat 2>/dev/null | awk '/OpenClash Skip (WAN|WISP WAN|Guest) DNS Hijack|U60 Client OC Bypass DNS/ {print $NF}'); do
    nft delete rule inet fw4 dstnat handle "$h" 2>/dev/null || true
 done
+if [ "$en_mode" = "fake-ip" ]; then
+   nft 'insert rule inet fw4 dstnat position 0 iifname "br-lan" ether saddr @u60_cli_oc_bypass_mac meta l4proto { tcp, udp } th dport 53 counter return comment "U60 Client OC Bypass DNS Skip"' 2>/dev/null || true
+   nft 'insert rule inet fw4 dstnat position 0 iifname "br-lan" ether saddr @u60_cli_oc_bypass_mac ip daddr 192.168.0.1 meta l4proto { tcp, udp } th dport 53 dnat ip to 223.5.5.5:53 comment "U60 Client OC Bypass DNS DNAT"' 2>/dev/null || true
+fi
+if [ "$guest_allow_proxy" != "1" ]; then
+   nft 'insert rule inet fw4 dstnat position 0 iifname "br-guest" counter return comment "OpenClash Skip Guest DNS Hijack"' 2>/dev/null || true
+fi
 nft 'insert rule inet fw4 dstnat position 0 iifname "rmnet*" counter return comment "OpenClash Skip WAN DNS Hijack"' 2>/dev/null || true
 if [ "$wisp_enabled" = "1" ]; then
    nft 'insert rule inet fw4 dstnat position 0 iifname "wlan0" counter return comment "OpenClash Skip WISP WAN DNS Hijack"' 2>/dev/null || true
@@ -111,6 +122,9 @@ nft flush chain inet fw4 openclash_mangle
 # Never TPROXY unsolicited inbound packets from cellular WAN or active WISP WAN interfaces
 nft 'add rule inet fw4 openclash_mangle iifname "rmnet*" counter return'
 [ "$wisp_enabled" = "1" ] && nft 'add rule inet fw4 openclash_mangle iifname "wlan0" counter return'
+[ "$guest_allow_proxy" != "1" ] && nft 'add rule inet fw4 openclash_mangle iifname "br-guest" counter return comment "U60 Guest OC Bypass"'
+nft list set inet fw4 u60_cli_oc_bypass_mac >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle ether saddr @u60_cli_oc_bypass_mac counter return comment "U60 Client OC Bypass MAC"'
+nft list set inet fw4 u60_cli_oc_bypass_ip >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_mangle ip saddr @u60_cli_oc_bypass_ip counter return comment "U60 Client OC Bypass IP'
 # Bypass LAN / RFC1918 / CGNAT / loopback / multicast destinations
 nft 'add rule inet fw4 openclash_mangle ip daddr @localnetwork counter return'
 # Bypass reply packets
@@ -299,6 +313,8 @@ if [ "$ipv6_enable" = "1" ] && [ "$ipv6_mode" = "0" ] && \
 
    nft 'add rule inet fw4 openclash_raw_v6 iifname "rmnet*" counter return'
    [ "$wisp_enabled" = "1" ] && nft 'add rule inet fw4 openclash_raw_v6 iifname "wlan0" counter return'
+   [ "$guest_allow_proxy" != "1" ] && nft 'add rule inet fw4 openclash_raw_v6 iifname "br-guest" counter return comment "U60 Guest OC Bypass v6"'
+   nft list set inet fw4 u60_cli_oc_bypass_mac >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_raw_v6 ether saddr @u60_cli_oc_bypass_mac counter return comment "U60 Client OC Bypass MAC v6'
    nft 'add rule inet fw4 openclash_raw_v6 iif "lo" counter return'
    nft list set inet fw4 localnetwork6 >/dev/null 2>&1 && nft 'add rule inet fw4 openclash_raw_v6 ip6 daddr @localnetwork6 counter return'
    nft 'add rule inet fw4 openclash_raw_v6 meta l4proto { tcp, udp } th dport 53 counter return'

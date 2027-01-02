@@ -7,14 +7,24 @@ set -u
 mkdir -p /var/run/hostapd
 
 CONFS=""
+PRIMARY_CONFS=""
 NEED_WLAN2=0
+NEED_GUEST=0
 if [ -f /var/run/hostapd-u60/wlan2.conf ]; then
 	NEED_WLAN2=1
 	CONFS="/var/run/hostapd-u60/wlan2.conf"
+	PRIMARY_CONFS="/var/run/hostapd-u60/wlan2.conf"
 fi
 if [ -f /var/run/hostapd-u60/wlan0.conf ]; then
 	CONFS="$CONFS /var/run/hostapd-u60/wlan0.conf"
+	PRIMARY_CONFS="$PRIMARY_CONFS /var/run/hostapd-u60/wlan0.conf"
 fi
+for _gif in wlan3 wlan1; do
+	if [ -f "/var/run/hostapd-u60/${_gif}.conf" ]; then
+		NEED_GUEST=1
+		CONFS="$CONFS /var/run/hostapd-u60/${_gif}.conf"
+	fi
+done
 
 [ -n "$CONFS" ] || exit 0
 
@@ -52,7 +62,23 @@ if [ "$NEED_WLAN2" = "1" ] && [ ! -d /sys/class/net/wlan2 ]; then
 	ip link set dev wlan2 address "$_m5" 2>/dev/null || :
 fi
 
-for IFACE in wlan2 wlan0; do
+if [ "$NEED_GUEST" = "1" ]; then
+	[ -x /usr/libexec/u60-guest-ctl ] && /usr/libexec/u60-guest-ctl ensure-net >/dev/null 2>&1 || :
+	for _gif in wlan3 wlan1; do
+		[ -f "/var/run/hostapd-u60/${_gif}.conf" ] || continue
+		if [ ! -d "/sys/class/net/${_gif}" ]; then
+			iw phy "$PHY" interface add "$_gif" type __ap 2>/dev/null || :
+		fi
+		_gsec="guest_5g"; _gdef="5c:4d:bf:bd:39:eb"
+		[ "$_gif" = "wlan1" ] && { _gsec="guest_2g"; _gdef="5c:4d:bf:b5:39:eb"; }
+		_gmac="$(sed -n "/config wifi-iface '${_gsec}'/,/^config /s/.*option macaddr '\([^']*\)'.*/\1/p" /proc/1/root/etc/config/wireless 2>/dev/null | head -n 1 | tr 'A-F' 'a-f')"
+		[ -n "$_gmac" ] || _gmac="$_gdef"
+		ip link set dev "$_gif" down 2>/dev/null || :
+		ip link set dev "$_gif" address "$_gmac" 2>/dev/null || :
+	done
+fi
+
+for IFACE in wlan2 wlan0 wlan3 wlan1; do
 	rm -f "/var/run/hostapd/${IFACE}" 2>/dev/null || :
 	if [ -f "/var/run/hostapd-u60/${IFACE}.conf" ] && [ -d "/sys/class/net/${IFACE}" ]; then
 		ip link set dev "$IFACE" down 2>/dev/null || :
@@ -62,6 +88,9 @@ for IFACE in wlan2 wlan0; do
 		if [ "$IFACE" != "wlan0" ] || [ ! -f "/var/run/hostapd-u60/wpa_supplicant-wlan0.conf" ]; then
 			ip link set dev "$IFACE" down 2>/dev/null || :
 			ip link set dev "$IFACE" nomaster 2>/dev/null || :
+			case "$IFACE" in
+				wlan1|wlan3) iw dev "$IFACE" del 2>/dev/null || : ;;
+			esac
 		fi
 	fi
 done
@@ -132,7 +161,7 @@ apply_post_up_txpower_bg() {
 		if [ -x /proc/1/root/usr/sbin/hostapd_cli ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
 			HCLI="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli"
 		fi
-		for _ifn in wlan0 wlan2; do
+		for _ifn in wlan0 wlan2 wlan1 wlan3; do
 			[ -f "/var/run/hostapd-u60/${_ifn}.conf" ] || continue
 			(
 				_txp=30
@@ -149,10 +178,13 @@ apply_post_up_txpower_bg() {
 						case "$_st" in
 							*"state=ENABLED"*)
 								sleep 1
-								ip link set dev "$_ifn" master br-lan 2>/dev/null || :
+								_br="br-lan"
+								case "$_ifn" in wlan1|wlan3) _br="br-guest" ;; esac
+								ip link set dev "$_ifn" master "$_br" 2>/dev/null || :
 								iw dev "$_ifn" set txpower fixed "$_mbm" 2>/dev/null || \
 									iw dev "$_ifn" set txpower limit "$_mbm" 2>/dev/null || :
 								rm -f /tmp/u60-wifi-status.json 2>/dev/null || :
+								[ -x /usr/libexec/u60-guest-ctl ] && /usr/libexec/u60-guest-ctl status >/dev/null 2>&1 || :
 								exit 0
 								;;
 						esac
@@ -166,6 +198,26 @@ apply_post_up_txpower_bg() {
 }
 
 apply_post_up_txpower_bg
+
+if [ "$NEED_GUEST" = "1" ] && [ -n "$PRIMARY_CONFS" ]; then
+	# shellcheck disable=SC2086
+	run_hapd $CONFS
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		logger -t u60-wifi "Warning: hostapd with guest VAP exited ($rc); retrying primary APs only"
+		rm -f /var/run/hostapd/wlan1 /var/run/hostapd/wlan3 2>/dev/null || :
+		for _gif in wlan3 wlan1; do
+			if [ -d "/sys/class/net/${_gif}" ]; then
+				ip link set dev "$_gif" down 2>/dev/null || :
+				ip link set dev "$_gif" nomaster 2>/dev/null || :
+				iw dev "$_gif" del 2>/dev/null || :
+			fi
+		done
+		CONFS="$PRIMARY_CONFS"
+	else
+		exit 0
+	fi
+fi
 
 if [ "$NEED_WLAN2" = "1" ] && [ -f /var/run/hostapd-u60/wlan0.conf ]; then
 	# shellcheck disable=SC2086

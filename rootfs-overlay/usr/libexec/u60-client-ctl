@@ -1,0 +1,238 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# u60-client-ctl: Per-client firewall isolation, OpenClash bypass, rate-limit, and kick manager
+set -u
+
+ACTION="${1:-status}"
+CONF="/etc/u60-client-policy.conf"
+OUT="/tmp/u60-scr-clients-pol.json"
+LOCK="/tmp/u60-client-ctl.lock"
+HCLI="/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/hostapd_cli"
+
+norm_mac() {
+	printf '%s' "${1:-}" | tr 'A-F' 'a-f' | tr -cd '0-9a-f:'
+}
+
+valid_mac() {
+	printf '%s\n' "$1" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+}
+
+build_mac_ip_map() {
+	{
+		awk 'NF>=3 && $2 ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/ { print tolower($2) " " $3 }' /tmp/dhcp.leases 2>/dev/null || :
+		ip -4 neigh show dev br-lan 2>/dev/null | awk '/lladdr/ { for(i=1;i<=NF;i++) if($i=="lladdr" && $(i+1) ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/) print tolower($(i+1)) " " $1 }' || :
+		ip -4 neigh show dev br-guest 2>/dev/null | awk '/lladdr/ { for(i=1;i<=NF;i++) if($i=="lladdr" && $(i+1) ~ /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/) print tolower($(i+1)) " " $1 }' || :
+	} | awk '!seen[$1]++ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $1 " " $2 }'
+}
+
+lookup_ip() {
+	_map="$1"
+	_mac="$2"
+	printf '%s\n' "$_map" | awk -v m="$_mac" '$1==m { print $2; exit }'
+}
+
+kick_mac() {
+	_mac="$(norm_mac "${1:-}")"
+	valid_mac "$_mac" || return 0
+	for _ifn in wlan0 wlan1 wlan2 wlan3; do
+		if [ -e "/var/run/hostapd/${_ifn}" ]; then
+			# shellcheck disable=SC2086
+			$HCLI -p /var/run/hostapd -i "$_ifn" deauthenticate "$_mac" >/dev/null 2>&1 || :
+		fi
+	done
+}
+
+sync_oc_bypass() {
+	command -v nft >/dev/null 2>&1 || return 0
+	nft list table inet fw4 >/dev/null 2>&1 || return 0
+	nft list set inet fw4 u60_cli_oc_bypass_mac >/dev/null 2>&1 || return 0
+	nft list set inet fw4 u60_cli_oc_bypass_ip >/dev/null 2>&1 || return 0
+
+	_map="$(build_mac_ip_map)"
+	_macs=""
+	_ips=""
+	if [ -r "$CONF" ]; then
+		while IFS='|' read -r m blk nc ocb lim; do
+			m="$(norm_mac "$m")"
+			valid_mac "$m" || continue
+			[ "$ocb" = "1" ] || continue
+			_macs="${_macs}${_macs:+, }${m}"
+			_ip="$(lookup_ip "$_map" "$m")"
+			if [ -n "$_ip" ]; then
+				_ips="${_ips}${_ips:+, }${_ip}"
+			fi
+		done < "$CONF"
+	fi
+
+	nft flush set inet fw4 u60_cli_oc_bypass_mac >/dev/null 2>&1 || :
+	nft flush set inet fw4 u60_cli_oc_bypass_ip >/dev/null 2>&1 || :
+	[ -n "$_macs" ] && nft "add element inet fw4 u60_cli_oc_bypass_mac { $_macs }" >/dev/null 2>&1 || :
+	[ -n "$_ips" ] && nft "add element inet fw4 u60_cli_oc_bypass_ip { $_ips }" >/dev/null 2>&1 || :
+}
+
+write_status() {
+	_now="$(date +%s 2>/dev/null || echo 0)"
+	_items=""
+	if [ -r "$CONF" ]; then
+		while IFS='|' read -r m blk nc ocb lim; do
+			m="$(norm_mac "$m")"
+			valid_mac "$m" || continue
+			[ "$blk" = "1" ] || blk=0
+			[ "$nc" = "1" ] || nc=0
+			[ "$ocb" = "1" ] || ocb=0
+			case "$lim" in ''|*[!0-9]*) lim=0 ;; esac
+			_it="$(printf '{"mac":"%s","blocked":%d,"no_corp":%d,"oc_bypass":%d,"limit_mbps":%d}' "$m" "$blk" "$nc" "$ocb" "$lim")"
+			_items="${_items}${_items:+,}${_it}"
+		done < "$CONF"
+	fi
+	_json="$(printf '{"policies":[%s],"ts":%d}' "$_items" "$_now")"
+	printf '%s\n' "$_json" > "${OUT}.tmp.$$" && mv -f "${OUT}.tmp.$$" "$OUT"
+	printf '%s\n' "$_json"
+}
+
+apply_policy() {
+	command -v nft >/dev/null 2>&1 || return 0
+	_map="$(build_mac_ip_map)"
+	_g_lim="$(uci -q get u60_wifi.guest.limit_mbps 2>/dev/null || echo 0)"
+	case "$_g_lim" in 5|15|30) ;; *) _g_lim=0 ;; esac
+
+	_nft_tmp="/tmp/u60-policy.$$.nft"
+	{
+		echo "table inet u60_policy {"
+		echo "  chain cli_forward {"
+		echo "    type filter hook forward priority filter - 5; policy accept;"
+		echo '    iifname "br-guest" oifname { "br-lan", "company" } counter drop comment "u60-guest-iso-if"'
+		echo '    iifname "br-guest" ip daddr 192.168.0.0/24 counter drop comment "u60-guest-iso-lan"'
+		if [ "$_g_lim" -gt 0 ]; then
+			_gkb=$((_g_lim * 125))
+			_gbs=$((_gkb / 4))
+			[ "$_gbs" -lt 256 ] && _gbs=256
+			echo "    iifname \"br-guest\" limit rate over ${_gkb} kbytes/second burst ${_gbs} kbytes counter drop comment \"u60-guest-ul\""
+			echo "    oifname \"br-guest\" limit rate over ${_gkb} kbytes/second burst ${_gbs} kbytes counter drop comment \"u60-guest-dl\""
+		fi
+		if [ -r "$CONF" ]; then
+			while IFS='|' read -r m blk nc ocb lim; do
+				m="$(norm_mac "$m")"
+				valid_mac "$m" || continue
+				[ "$blk" = "1" ] || blk=0
+				[ "$nc" = "1" ] || nc=0
+				[ "$ocb" = "1" ] || ocb=0
+				case "$lim" in ''|*[!0-9]*) lim=0 ;; esac
+				_ip="$(lookup_ip "$_map" "$m")"
+				if [ "$blk" = "1" ]; then
+					echo "    ether saddr ${m} counter drop comment \"u60-blk-mac\""
+					if [ -n "$_ip" ]; then
+						echo "    ip saddr ${_ip} counter drop comment \"u60-blk-sip\""
+						echo "    ip daddr ${_ip} counter drop comment \"u60-blk-dip\""
+					fi
+				fi
+				if [ "$nc" = "1" ]; then
+					echo "    ether saddr ${m} oifname \"company\" counter drop comment \"u60-nocorp-mac\""
+					if [ -n "$_ip" ]; then
+						echo "    ip saddr ${_ip} oifname \"company\" counter drop comment \"u60-nocorp-sip\""
+						echo "    iifname \"company\" ip daddr ${_ip} counter drop comment \"u60-nocorp-dip\""
+					fi
+				fi
+				if [ "$lim" -gt 0 ]; then
+					_kb=$((lim * 125))
+					_bs=$((_kb / 4))
+					[ "$_bs" -lt 256 ] && _bs=256
+					echo "    ether saddr ${m} limit rate over ${_kb} kbytes/second burst ${_bs} kbytes counter drop comment \"u60-lim-ul\""
+					if [ -n "$_ip" ]; then
+						echo "    ip daddr ${_ip} limit rate over ${_kb} kbytes/second burst ${_bs} kbytes counter drop comment \"u60-lim-dl\""
+					fi
+				fi
+			done < "$CONF"
+		fi
+		echo "  }"
+		echo "}"
+	} > "$_nft_tmp"
+
+	if nft -c -f "$_nft_tmp" >/dev/null 2>&1; then
+		nft delete table inet u60_policy >/dev/null 2>&1 || :
+		nft -f "$_nft_tmp" >/dev/null 2>&1 || :
+	fi
+	rm -f "$_nft_tmp"
+	sync_oc_bypass
+	write_status >/dev/null
+}
+
+update_row() {
+	_tmac="$(norm_mac "$1")"
+	_field="$2"
+	_val="$3"
+	valid_mac "$_tmac" || { echo "invalid mac" >&2; exit 1; }
+
+	_blk=0; _nc=0; _ocb=0; _lim=0
+	_tmp="${CONF}.tmp.$$"
+	: > "$_tmp"
+	if [ -r "$CONF" ]; then
+		while IFS='|' read -r m blk nc ocb lim; do
+			m="$(norm_mac "$m")"
+			valid_mac "$m" || continue
+			if [ "$m" = "$_tmac" ]; then
+				[ "$blk" = "1" ] && _blk=1
+				[ "$nc" = "1" ] && _nc=1
+				[ "$ocb" = "1" ] && _ocb=1
+				case "$lim" in ''|*[!0-9]*) _lim=0 ;; *) _lim="$lim" ;; esac
+			else
+				printf '%s|%s|%s|%s|%s\n' "$m" "$blk" "$nc" "$ocb" "$lim" >> "$_tmp"
+			fi
+		done < "$CONF"
+	fi
+
+	case "$_field" in
+		blocked)    [ "$_val" = "1" ] && _blk=1 || _blk=0 ;;
+		no_corp)    [ "$_val" = "1" ] && _nc=1 || _nc=0 ;;
+		oc_bypass)  [ "$_val" = "1" ] && _ocb=1 || _ocb=0 ;;
+		limit_mbps) case "$_val" in 0|5|15|30) _lim="$_val" ;; *) rm -f "$_tmp"; exit 1 ;; esac ;;
+		reset)      _blk=0; _nc=0; _ocb=0; _lim=0 ;;
+		*)          rm -f "$_tmp"; echo "unknown field" >&2; exit 1 ;;
+	esac
+
+	if [ "$_blk" != "0" ] || [ "$_nc" != "0" ] || [ "$_ocb" != "0" ] || [ "$_lim" != "0" ]; then
+		printf '%s|%s|%s|%s|%s\n' "$_tmac" "$_blk" "$_nc" "$_ocb" "$_lim" >> "$_tmp"
+	fi
+	chmod 0644 "$_tmp"
+	mv -f "$_tmp" "$CONF"
+}
+
+case "$ACTION" in
+	status)
+		write_status
+		;;
+	sync-oc-bypass)
+		sync_oc_bypass
+		;;
+	apply|boot-apply)
+		exec 9>"$LOCK"; flock -w 5 9 || exit 0
+		apply_policy
+		write_status
+		;;
+	set)
+		exec 9>"$LOCK"; flock -w 5 9 || exit 0
+		_m="${2:-}"
+		_f="${3:-}"
+		_v="${4:-0}"
+		update_row "$_m" "$_f" "$_v"
+		apply_policy
+		if [ "$_f" = "blocked" ] && [ "$_v" = "1" ]; then
+			kick_mac "$_m"
+		fi
+		write_status
+		;;
+	reset)
+		exec 9>"$LOCK"; flock -w 5 9 || exit 0
+		update_row "${2:-}" "reset" "0"
+		apply_policy
+		write_status
+		;;
+	kick)
+		kick_mac "${2:-}"
+		printf '{"ok":true}\n'
+		;;
+	*)
+		echo "usage: $0 {status|apply|boot-apply|sync-oc-bypass|set <mac> <field> <val>|reset <mac>|kick <mac>}" >&2
+		exit 1
+		;;
+esac

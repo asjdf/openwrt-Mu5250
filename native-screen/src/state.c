@@ -28,7 +28,10 @@
 #define SMS_CACHE    "/tmp/u60-scr-sms.json"
 #define OC_CACHE     "/tmp/u60-scr-oc.json"
 #define CORP_CACHE   "/tmp/u60-scr-corp.json"
-#define WARMER_CACHE "/tmp/u60-scr-warmer.json"
+#define WARMER_CACHE  "/tmp/u60-scr-warmer.json"
+#define GUEST_CACHE   "/tmp/u60-scr-guest.json"
+#define CLIPOL_CACHE  "/tmp/u60-scr-clients-pol.json"
+#define MAX_CLI_POL   64
 #define IPCHK_PATH   "/tmp/u60-ipcheck.json"
 #define IPCHK_DONE   "/tmp/u60-ipcheck-done"
 #define LATENCY_PATH "/tmp/u60-latency.json"
@@ -87,6 +90,28 @@ static ino_t    g_warmer_ino          = 0;
 static time_t   g_warmer_sec          = -1;
 static long     g_warmer_nsec         = -1;
 static off_t    g_warmer_size         = -1;
+static uint32_t g_last_guest_poll_ms  = 0;
+static int      g_prev_guest_active   = 0;
+static ino_t    g_guest_ino           = 0;
+static time_t   g_guest_sec           = -1;
+static long     g_guest_nsec          = -1;
+static off_t    g_guest_size          = -1;
+static uint32_t g_last_clipol_poll_ms = 0;
+static int      g_prev_clipol_active  = 0;
+static ino_t    g_clipol_ino          = 0;
+static time_t   g_clipol_sec          = -1;
+static long     g_clipol_nsec         = -1;
+static off_t    g_clipol_size         = -1;
+
+typedef struct {
+    char mac[20];
+    int  blocked;
+    int  no_corp;
+    int  oc_bypass;
+    int  limit_mbps;
+} cli_pol_t;
+static cli_pol_t g_cli_pols[MAX_CLI_POL];
+static int       g_cli_pol_n = 0;
 static uint32_t g_last_corp_probe_ms = 0;
 static uint32_t g_corp_probe_cmd_ms  = 0;
 static int      g_prev_corp_active   = 0;
@@ -246,6 +271,21 @@ static void escape_wifi_qr_field(const char *src, char *dst, size_t cap)
     dst[o] = '\0';
 }
 
+void state_wifi_guest_qr(const u60_state_t *s, char *out, size_t cap)
+{
+    const char *ssid = s->guest_ssid[0] ? s->guest_ssid : "U60Pro_Guest";
+    const char *key  = s->guest_key;
+    const char *enc  = s->guest_enc;
+    const char *t = (!strcmp(enc, "none")) ? "nopass" : "WPA";
+    char esc_ssid[128], esc_key[160];
+    escape_wifi_qr_field(ssid, esc_ssid, sizeof(esc_ssid));
+    escape_wifi_qr_field(key, esc_key, sizeof(esc_key));
+    if (!strcmp(t, "nopass"))
+        snprintf(out, cap, "WIFI:T:nopass;S:%s;;", esc_ssid);
+    else
+        snprintf(out, cap, "WIFI:T:%s;S:%s;P:%s;;", t, esc_ssid, esc_key);
+}
+
 void state_wifi_band_qr(const u60_state_t *s, int band_idx, char *out, size_t cap)
 {
     if (band_idx < 0 || band_idx > 2) band_idx = 0;
@@ -340,6 +380,11 @@ void state_init(u60_state_t *s)
     s->warmer_min_bat_pct = 20;
     s->warmer_usb_only = 0;
     s->warmer_keep_awake = 1;
+    s->guest_band = 1;
+    s->guest_isolate = 1;
+    snprintf(s->guest_ssid, sizeof(s->guest_ssid), "U60Pro_Guest");
+    snprintf(s->guest_key, sizeof(s->guest_key), "88888888");
+    snprintf(s->guest_enc, sizeof(s->guest_enc), "sae-mixed");
     snprintf(s->operator_zh, sizeof(s->operator_zh), "中国移动");
     snprintf(s->operator_short, sizeof(s->operator_short), "移动");
     snprintf(s->sim_state, sizeof(s->sim_state), "ready");
@@ -911,6 +956,86 @@ static void parse_warmer_cache(u60_state_t *s, uint32_t now_ms)
     json_get(buf, "reason", s->warmer_reason, sizeof(s->warmer_reason));
 }
 
+static void apply_client_pols(u60_state_t *s)
+{
+    if (!s) return;
+    for (int i = 0; i < s->client_n; i++) {
+        u60_client_t *cl = &s->clients[i];
+        cl->blocked = 0;
+        cl->no_corp = 0;
+        cl->oc_bypass = 0;
+        cl->limit_mbps = 0;
+        if (!cl->mac[0]) continue;
+        for (int j = 0; j < g_cli_pol_n; j++) {
+            if (!strcasecmp(cl->mac, g_cli_pols[j].mac)) {
+                cl->blocked = g_cli_pols[j].blocked;
+                cl->no_corp = g_cli_pols[j].no_corp;
+                cl->oc_bypass = g_cli_pols[j].oc_bypass;
+                cl->limit_mbps = g_cli_pols[j].limit_mbps;
+                break;
+            }
+        }
+    }
+}
+
+static void parse_guest_cache(u60_state_t *s, uint32_t now_ms)
+{
+    char buf[1024];
+    if (read_file_buf(GUEST_CACHE, buf, sizeof(buf)) <= 10) return;
+
+    int new_en = (int)json_get_int(buf, "enabled", s->guest_enabled);
+    if (ms_before(now_ms, s->guest_pend_until) && new_en != s->guest_pend_val) {
+        /* keep optimistic toggle until settled */
+    } else {
+        s->guest_enabled = new_en ? 1 : 0;
+        s->guest_pend_until = 0;
+    }
+    s->guest_active      = (int)json_get_int(buf, "active", s->guest_active) ? 1 : 0;
+    s->guest_paused_wisp = (int)json_get_int(buf, "paused_by_wisp", s->guest_paused_wisp) ? 1 : 0;
+    char v[64];
+    if (json_get(buf, "band", v, sizeof(v)) && v[0])
+        s->guest_band = (!strcmp(v, "2g")) ? 0 : 1;
+    if (json_get(buf, "ssid", v, sizeof(v)) && v[0])
+        snprintf(s->guest_ssid, sizeof(s->guest_ssid), "%s", v);
+    if (json_get(buf, "key", v, sizeof(v)))
+        snprintf(s->guest_key, sizeof(s->guest_key), "%s", v);
+    if (json_get(buf, "encryption", v, sizeof(v)) && v[0])
+        snprintf(s->guest_enc, sizeof(s->guest_enc), "%s", v);
+    s->guest_isolate     = (int)json_get_int(buf, "isolate", s->guest_isolate) ? 1 : 0;
+    s->guest_allow_proxy = (int)json_get_int(buf, "allow_proxy", s->guest_allow_proxy) ? 1 : 0;
+    s->guest_limit_mbps  = (int)json_get_int(buf, "limit_mbps", s->guest_limit_mbps);
+    s->guest_client_n    = (int)json_get_int(buf, "client_count", s->guest_client_n);
+}
+
+static void parse_client_pol_cache(u60_state_t *s)
+{
+    char buf[4096];
+    if (read_file_buf(CLIPOL_CACHE, buf, sizeof(buf)) <= 10) return;
+    char arr[3800];
+    if (!json_get(buf, "policies", arr, sizeof(arr))) return;
+    g_cli_pol_n = 0;
+    const char *p = arr, *lim = arr + strlen(arr);
+    while (g_cli_pol_n < MAX_CLI_POL && (p = next_obj(p, lim)) != NULL) {
+        const char *e = find_obj_end(p);
+        if (!e) break;
+        char item[256];
+        size_t l = (size_t)(e - p + 1);
+        if (l >= sizeof(item)) l = sizeof(item) - 1;
+        memcpy(item, p, l); item[l] = 0;
+        cli_pol_t *cp = &g_cli_pols[g_cli_pol_n];
+        memset(cp, 0, sizeof(*cp));
+        if (json_get(item, "mac", cp->mac, sizeof(cp->mac)) && cp->mac[0]) {
+            cp->blocked    = (int)json_get_int(item, "blocked", 0) ? 1 : 0;
+            cp->no_corp    = (int)json_get_int(item, "no_corp", 0) ? 1 : 0;
+            cp->oc_bypass  = (int)json_get_int(item, "oc_bypass", 0) ? 1 : 0;
+            cp->limit_mbps = (int)json_get_int(item, "limit_mbps", 0);
+            g_cli_pol_n++;
+        }
+        p = e + 1;
+    }
+    apply_client_pols(s);
+}
+
 static void parse_corp_cache(u60_state_t *s, uint32_t now_ms)
 {
     static char buf[12288];
@@ -1322,6 +1447,30 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
         g_warmer_nsec = wst.st_mtim.tv_nsec;
         g_warmer_size = wst.st_size;
         parse_warmer_cache(s, now_ms);
+        changed = 1;
+    }
+
+    struct stat gst;
+    if (stat(GUEST_CACHE, &gst) == 0 &&
+        (gst.st_ino != g_guest_ino || gst.st_mtim.tv_sec != g_guest_sec ||
+         gst.st_mtim.tv_nsec != g_guest_nsec || gst.st_size != g_guest_size)) {
+        g_guest_ino  = gst.st_ino;
+        g_guest_sec  = gst.st_mtim.tv_sec;
+        g_guest_nsec = gst.st_mtim.tv_nsec;
+        g_guest_size = gst.st_size;
+        parse_guest_cache(s, now_ms);
+        changed = 1;
+    }
+
+    struct stat pst;
+    if (stat(CLIPOL_CACHE, &pst) == 0 &&
+        (pst.st_ino != g_clipol_ino || pst.st_mtim.tv_sec != g_clipol_sec ||
+         pst.st_mtim.tv_nsec != g_clipol_nsec || pst.st_size != g_clipol_size)) {
+        g_clipol_ino  = pst.st_ino;
+        g_clipol_sec  = pst.st_mtim.tv_sec;
+        g_clipol_nsec = pst.st_mtim.tv_nsec;
+        g_clipol_size = pst.st_size;
+        parse_client_pol_cache(s);
         changed = 1;
     }
 
@@ -2150,12 +2299,14 @@ int state_poll(u60_state_t *s, uint32_t now_ms)
                     json_get(item, "mac", cl->mac, sizeof(cl->mac));
                     json_get(item, "band", cl->band, sizeof(cl->band));
                     if (json_get(item, "wired", v, sizeof(v))) cl->wired = !strcmp(v, "true");
+                    if (json_get(item, "guest", v, sizeof(v))) cl->is_guest = !strcmp(v, "true");
                     cl->signal_dbm = (int)json_get_int(item, "signal_dbm", -60);
                     if (json_get(item, "tx_mbps", v, sizeof(v))) cl->tx_mbps = (int)(atof(v) + 0.5);
                     if (json_get(item, "rx_mbps", v, sizeof(v))) cl->rx_mbps = (int)(atof(v) + 0.5);
                     cl->rate_mbps  = (int)json_get_int(item, "rate_mbps", cl->tx_mbps);
                     p = e + 1;
                 }
+                apply_client_pols(s);
             }
         }
 
@@ -3370,6 +3521,158 @@ void state_act_warmer_reset(u60_state_t *s, uint32_t now_ms)
     run_bg("/usr/libexec/u60-warmer-ctl reset");
 }
 
+void state_guest_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms)
+{
+    (void)s;
+    if (!screen_on) {
+        g_prev_guest_active = 0;
+        return;
+    }
+    int entered = (active_view && !g_prev_guest_active);
+    g_prev_guest_active = active_view;
+    if (!active_view) return;
+    if (entered || g_last_guest_poll_ms == 0 || (uint32_t)(now_ms - g_last_guest_poll_ms) >= 3000u) {
+        g_last_guest_poll_ms = now_ms ? now_ms : 1u;
+        run_bg("/usr/libexec/u60-guest-ctl status");
+    }
+}
+
+void state_client_pol_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms)
+{
+    (void)s;
+    if (!screen_on) {
+        g_prev_clipol_active = 0;
+        return;
+    }
+    int entered = (active_view && !g_prev_clipol_active);
+    g_prev_clipol_active = active_view;
+    if (!active_view) return;
+    if (entered || g_last_clipol_poll_ms == 0 || (uint32_t)(now_ms - g_last_clipol_poll_ms) >= 3000u) {
+        g_last_clipol_poll_ms = now_ms ? now_ms : 1u;
+        run_bg("/usr/libexec/u60-client-ctl status");
+    }
+}
+
+void state_act_guest_toggle(u60_state_t *s, int enable, uint32_t now_ms)
+{
+    if (!s) return;
+    s->guest_enabled = enable ? 1 : 0;
+    s->guest_pend_val = s->guest_enabled;
+    s->guest_pend_until = ms_deadline(now_ms, 12000);
+    if (!enable) {
+        s->guest_active = 0;
+        s->guest_paused_wisp = 0;
+    } else if (s->rep_enabled) {
+        s->guest_paused_wisp = 1;
+    }
+    g_last_guest_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(enable ? "/usr/libexec/u60-guest-ctl toggle 1"
+                  : "/usr/libexec/u60-guest-ctl toggle 0");
+}
+
+void state_act_guest_set_kv(u60_state_t *s, const char *key, const char *val, uint32_t now_ms)
+{
+    if (!s || !key || !val || !key[0] || !val[0]) return;
+    if (!strcmp(key, "BAND")) {
+        s->guest_band = (!strcmp(val, "2g")) ? 0 : 1;
+    } else if (!strcmp(key, "ISOLATE")) {
+        s->guest_isolate = atoi(val) ? 1 : 0;
+    } else if (!strcmp(key, "ALLOW_PROXY")) {
+        s->guest_allow_proxy = atoi(val) ? 1 : 0;
+    } else if (!strcmp(key, "LIMIT_MBPS")) {
+        s->guest_limit_mbps = atoi(val);
+    } else if (!strcmp(key, "SSID")) {
+        snprintf(s->guest_ssid, sizeof(s->guest_ssid), "%s", val);
+    } else if (!strcmp(key, "KEY")) {
+        snprintf(s->guest_key, sizeof(s->guest_key), "%s", val);
+    } else if (!strcmp(key, "ENCRYPTION")) {
+        snprintf(s->guest_enc, sizeof(s->guest_enc), "%s", val);
+    } else {
+        return;
+    }
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-guest-ctl set-kv %s '%s'", key, val);
+    g_last_guest_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_guest_regen_key(u60_state_t *s, uint32_t now_ms)
+{
+    (void)s;
+    g_last_guest_poll_ms = now_ms ? now_ms : 1u;
+    run_bg("/usr/libexec/u60-guest-ctl regen-key");
+}
+
+static int valid_mac_str(const char *m)
+{
+    if (!m || strlen(m) != 17) return 0;
+    for (int i = 0; i < 17; i++) {
+        if ((i % 3) == 2) {
+            if (m[i] != ':') return 0;
+        } else {
+            char c = m[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static void upsert_cli_pol_cache(const char *mac, const char *field, int val)
+{
+    int idx = -1;
+    for (int i = 0; i < g_cli_pol_n; i++) {
+        if (!strcasecmp(g_cli_pols[i].mac, mac)) { idx = i; break; }
+    }
+    if (idx < 0) {
+        if (g_cli_pol_n >= MAX_CLI_POL) return;
+        idx = g_cli_pol_n++;
+        memset(&g_cli_pols[idx], 0, sizeof(g_cli_pols[idx]));
+        snprintf(g_cli_pols[idx].mac, sizeof(g_cli_pols[idx].mac), "%s", mac);
+    }
+    if (!strcmp(field, "blocked")) g_cli_pols[idx].blocked = val ? 1 : 0;
+    else if (!strcmp(field, "no_corp")) g_cli_pols[idx].no_corp = val ? 1 : 0;
+    else if (!strcmp(field, "oc_bypass")) g_cli_pols[idx].oc_bypass = val ? 1 : 0;
+    else if (!strcmp(field, "limit_mbps")) g_cli_pols[idx].limit_mbps = val;
+}
+
+void state_act_client_set(u60_state_t *s, const char *mac, const char *field, int val, uint32_t now_ms)
+{
+    if (!s || !valid_mac_str(mac) || !field || !field[0]) return;
+    upsert_cli_pol_cache(mac, field, val);
+    apply_client_pols(s);
+    char cmd[160];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-client-ctl set %s %s %d", mac, field, val);
+    g_last_clipol_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_client_reset(u60_state_t *s, const char *mac, uint32_t now_ms)
+{
+    if (!s || !valid_mac_str(mac)) return;
+    for (int i = 0; i < g_cli_pol_n; i++) {
+        if (!strcasecmp(g_cli_pols[i].mac, mac)) {
+            for (int j = i + 1; j < g_cli_pol_n; j++) g_cli_pols[j - 1] = g_cli_pols[j];
+            g_cli_pol_n--;
+            break;
+        }
+    }
+    apply_client_pols(s);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-client-ctl reset %s", mac);
+    g_last_clipol_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_client_kick(u60_state_t *s, const char *mac, uint32_t now_ms)
+{
+    (void)s; (void)now_ms;
+    if (!valid_mac_str(mac)) return;
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-client-ctl kick %s", mac);
+    run_bg(cmd);
+}
+
 void state_act_chg_suspend_toggle(u60_state_t *s)
 {
     int next = (s->chg_policy == 2) ? 0 : 2;
@@ -3688,11 +3991,43 @@ void state_load_demo(u60_state_t *s)
     }
     build_wifi_qr_payload(s);
 
-    s->client_n = 1;
-    snprintf(s->clients[0].hostname, sizeof(s->clients[0].hostname), "iPhone");
-    snprintf(s->clients[0].ip, sizeof(s->clients[0].ip), "192.168.0.178");
-    snprintf(s->clients[0].band, sizeof(s->clients[0].band), "5G");
-    s->clients[0].signal_dbm = -48;
+    s->guest_enabled = 1;
+    s->guest_active = 1;
+    s->guest_paused_wisp = 0;
+    s->guest_band = 1;
+    snprintf(s->guest_ssid, sizeof(s->guest_ssid), "U60Pro_Guest");
+    snprintf(s->guest_key, sizeof(s->guest_key), "8K4M9P2Q");
+    snprintf(s->guest_enc, sizeof(s->guest_enc), "sae-mixed");
+    s->guest_isolate = 1;
+    s->guest_allow_proxy = 0;
+    s->guest_limit_mbps = 15;
+    s->guest_client_n = 1;
+
+    s->client_n = 3;
+    snprintf(s->clients[0].hostname, sizeof(s->clients[0].hostname), "MacBook-Pro");
+    snprintf(s->clients[0].ip, sizeof(s->clients[0].ip), "192.168.0.247");
+    snprintf(s->clients[0].mac, sizeof(s->clients[0].mac), "02:aa:bb:cc:dd:01");
+    snprintf(s->clients[0].band, sizeof(s->clients[0].band), "USB-CDC-NCM");
+    s->clients[0].wired = 1;
+    s->clients[0].tx_mbps = 5000;
+
+    snprintf(s->clients[1].hostname, sizeof(s->clients[1].hostname), "iPhone-16");
+    snprintf(s->clients[1].ip, sizeof(s->clients[1].ip), "192.168.0.108");
+    snprintf(s->clients[1].mac, sizeof(s->clients[1].mac), "02:aa:bb:cc:dd:02");
+    snprintf(s->clients[1].band, sizeof(s->clients[1].band), "5G");
+    s->clients[1].signal_dbm = -48;
+    s->clients[1].tx_mbps = 1200;
+    s->clients[1].no_corp = 1;
+    s->clients[1].oc_bypass = 1;
+
+    snprintf(s->clients[2].hostname, sizeof(s->clients[2].hostname), "Visitor-Phone");
+    snprintf(s->clients[2].ip, sizeof(s->clients[2].ip), "192.168.168.105");
+    snprintf(s->clients[2].mac, sizeof(s->clients[2].mac), "02:aa:bb:cc:dd:03");
+    snprintf(s->clients[2].band, sizeof(s->clients[2].band), "访客 5G");
+    s->clients[2].signal_dbm = -61;
+    s->clients[2].tx_mbps = 866;
+    s->clients[2].is_guest = 1;
+    s->clients[2].limit_mbps = 15;
 
     s->oc_configured = 1;
     s->oc_running = 1;

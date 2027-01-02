@@ -6,4 +6,6 @@ STOP=50
 
 start() {
 	[ -x /usr/libexec/u60-corp-ctl ] && /usr/libexec/u60-corp-ctl boot-apply >/dev/null 2>&1 || :
+	[ -x /usr/libexec/u60-guest-ctl ] && /usr/libexec/u60-guest-ctl boot-apply >/dev/null 2>&1 || :
+	[ -x /usr/libexec/u60-client-ctl ] && /usr/libexec/u60-client-ctl boot-apply >/dev/null 2>&1 || :
 }
