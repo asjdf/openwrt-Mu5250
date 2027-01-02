@@ -384,15 +384,24 @@ typedef struct {
     u60_corp_dns_t corp_dns[MAX_CORP_DNS];
     int      corp_dns_n;
 
-    /* Hand Warmer (SCHED_IDLE closed-loop power-controlled heater) */
+    /* Hand Warmer (SCHED_IDLE closed-loop power/temp-controlled heater) */
     int      warmer_running;
+    int      warmer_mode;          /* 0=power, 1=temp */
     double   warmer_target_w;
+    int      warmer_target_temp_c; /* 32..42 */
     double   warmer_actual_w;
     int      warmer_duty_pct;
     int      warmer_cpu_c;
     int      warmer_bat_c;
     int      warmer_rem_sec;
     int      warmer_dur_min;
+    int      warmer_cores;         /* 1..4 */
+    int      warmer_workload;      /* 0=eco, 1=balanced, 2=neon */
+    int      warmer_max_bat_c;     /* 38/40/42/44 */
+    int      warmer_max_cpu_c;     /* 65/72/78/82 */
+    int      warmer_min_bat_pct;   /* 15/20/30/50 */
+    int      warmer_usb_only;      /* 0/1 */
+    int      warmer_keep_awake;    /* 0/1 */
     int      warmer_throttled;
     char     warmer_reason[32];
     uint32_t warmer_pend_until;
@@ -598,6 +607,8 @@ void state_act_corp_dns_del(u60_state_t *s, int idx, uint32_t now_ms);
 void state_warmer_tick(u60_state_t *s, int active_view, int screen_on, uint32_t now_ms);
 void state_act_warmer_toggle(u60_state_t *s, int enable, uint32_t now_ms);
 void state_act_warmer_set(u60_state_t *s, double target_w, int dur_min, uint32_t now_ms);
+void state_act_warmer_set_kv(u60_state_t *s, const char *key, const char *val, uint32_t now_ms);
+void state_act_warmer_reset(u60_state_t *s, uint32_t now_ms);
 void state_act_chg_suspend_toggle(u60_state_t *s);
 void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
 int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);

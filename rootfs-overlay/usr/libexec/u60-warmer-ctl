@@ -1,49 +1,147 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-3.0-or-later
-# u60-warmer-ctl: Lifecycle & telemetry bridge for u60-handwarmer
+# u60-warmer-ctl: Control wrapper & status cache for u60-handwarmer
 set -u
 
-ACTION="${1:-status}"
-BIN="/usr/sbin/u60-handwarmer"
 CONF="/etc/u60-warmer.conf"
+BIN="/usr/sbin/u60-handwarmer"
 PIDF="/tmp/u60-handwarmer.pid"
 OUT="/tmp/u60-scr-warmer.json"
-LOCK="/tmp/u60-warmer-ctl.lock"
+LOCK="/tmp/u60-warmer.lock"
 
-TARGET_W="4.5"
-DUR_MIN="30"
+ACTION="${1:-status}"
 
-load_conf() {
+set_defaults() {
+	MODE="power"
 	TARGET_W="4.5"
+	TARGET_TEMP_C="38"
 	DUR_MIN="30"
-	if [ -r "$CONF" ]; then
-		while IFS='=' read -r k v; do
-			case "$k" in
-				TARGET_W) TARGET_W="$v" ;;
-				DUR_MIN)  DUR_MIN="$v" ;;
-			esac
-		done < "$CONF"
-	fi
-	clamp_params "$TARGET_W" "$DUR_MIN"
+	CORES="4"
+	WORKLOAD="balanced"
+	MAX_BAT_C="42"
+	MAX_CPU_C="78"
+	MIN_BAT_PCT="20"
+	USB_ONLY="0"
+	KEEP_AWAKE="1"
 }
 
-clamp_params() {
-	TARGET_W="$(awk -v x="${1:-4.5}" 'BEGIN {
+clamp_all() {
+	case "${MODE:-power}" in
+		power|temp) ;;
+		*) MODE="power" ;;
+	esac
+	TARGET_W="$(awk -v x="${TARGET_W:-4.5}" 'BEGIN {
 		if (x + 0 != x) x = 4.5
 		if (x < 3.0) x = 3.0
 		if (x > 8.0) x = 8.0
 		printf "%.1f", x
 	}')"
-	case "${2:-30}" in
-		0|15|30|60) DUR_MIN="$2" ;;
+	case "${DUR_MIN:-30}" in
+		0|15|30|60) ;;
 		*) DUR_MIN="30" ;;
 	esac
+	case "${CORES:-4}" in
+		1|2|3|4) ;;
+		*) CORES="4" ;;
+	esac
+	case "${WORKLOAD:-balanced}" in
+		eco|balanced|neon) ;;
+		*) WORKLOAD="balanced" ;;
+	esac
+	case "${MAX_BAT_C:-42}" in
+		38|40|42|44) ;;
+		*)
+			MAX_BAT_C="$(awk -v v="${MAX_BAT_C:-42}" 'BEGIN {
+				if (v + 0 != v) v = 42
+				v = int(v)
+				if (v < 38) v = 38
+				if (v > 44) v = 44
+				print v
+			}')"
+			;;
+	esac
+	case "${MAX_CPU_C:-78}" in
+		65|72|78|82) ;;
+		*)
+			MAX_CPU_C="$(awk -v v="${MAX_CPU_C:-78}" 'BEGIN {
+				if (v + 0 != v) v = 78
+				v = int(v)
+				if (v < 60) v = 60
+				if (v > 82) v = 82
+				print v
+			}')"
+			;;
+	esac
+	case "${MIN_BAT_PCT:-20}" in
+		15|20|30|50) ;;
+		*)
+			MIN_BAT_PCT="$(awk -v v="${MIN_BAT_PCT:-20}" 'BEGIN {
+				if (v + 0 != v) v = 20
+				v = int(v)
+				if (v < 10) v = 10
+				if (v > 80) v = 80
+				print v
+			}')"
+			;;
+	esac
+	case "${USB_ONLY:-0}" in
+		0|1) ;;
+		*) USB_ONLY="0" ;;
+	esac
+	case "${KEEP_AWAKE:-1}" in
+		0|1) ;;
+		*) KEEP_AWAKE="1" ;;
+	esac
+	TARGET_TEMP_C="$(awk -v v="${TARGET_TEMP_C:-38}" -v mb="${MAX_BAT_C:-42}" 'BEGIN {
+		if (v + 0 != v) v = 38
+		v = int(v)
+		cap = int(mb) - 1
+		if (cap > 42) cap = 42
+		if (cap < 32) cap = 32
+		if (v < 32) v = 32
+		if (v > cap) v = cap
+		print v
+	}')"
+}
+
+load_conf() {
+	set_defaults
+	if [ -r "$CONF" ]; then
+		while IFS='=' read -r k v; do
+			v="${v%$'\r'}"
+			case "$k" in
+				MODE)          MODE="$v" ;;
+				TARGET_W)      TARGET_W="$v" ;;
+				TARGET_TEMP_C) TARGET_TEMP_C="$v" ;;
+				DUR_MIN)       DUR_MIN="$v" ;;
+				CORES)         CORES="$v" ;;
+				WORKLOAD)      WORKLOAD="$v" ;;
+				MAX_BAT_C)     MAX_BAT_C="$v" ;;
+				MAX_CPU_C)     MAX_CPU_C="$v" ;;
+				MIN_BAT_PCT)   MIN_BAT_PCT="$v" ;;
+				USB_ONLY)      USB_ONLY="$v" ;;
+				KEEP_AWAKE)    KEEP_AWAKE="$v" ;;
+			esac
+		done < "$CONF"
+	fi
+	clamp_all
 }
 
 save_conf() {
-	clamp_params "$1" "$2"
+	clamp_all
 	_tmp="${CONF}.tmp.$$"
-	printf 'TARGET_W=%s\nDUR_MIN=%s\n' "$TARGET_W" "$DUR_MIN" > "$_tmp"
+	{
+		printf 'MODE=%s\n' "$MODE"
+		printf 'TARGET_W=%s\n' "$TARGET_W"
+		printf 'TARGET_TEMP_C=%s\n' "$TARGET_TEMP_C"
+		printf 'DUR_MIN=%s\n' "$DUR_MIN"
+		printf 'CORES=%s\n' "$CORES"
+		printf 'WORKLOAD=%s\n' "$WORKLOAD"
+		printf 'MAX_BAT_C=%s\n' "$MAX_BAT_C"
+		printf 'MAX_CPU_C=%s\n' "$MAX_CPU_C"
+		printf 'MIN_BAT_PCT=%s\n' "$MIN_BAT_PCT"
+		printf 'USB_ONLY=%s\n' "$USB_ONLY"
+		printf 'KEEP_AWAKE=%s\n' "$KEEP_AWAKE"
+	} > "$_tmp"
 	chmod 0644 "$_tmp"
 	mv -f "$_tmp" "$CONF"
 }
@@ -95,10 +193,27 @@ read_stopped_json() {
 	}')"
 	_cpu_c="$(awk -v t="$_cpu_t" 'BEGIN { printf "%d", t / 1000.0 + 0.5 }')"
 	_bat_c="$(awk -v t="$_bat_t" 'BEGIN { printf "%d", t / 10.0 + 0.5 }')"
-	_json="$(printf '{"running":0,"target_w":%s,"actual_w":%s,"duty_pct":0,"cpu_c":%d,"bat_c":%d,"rem_sec":0,"dur_min":%d,"throttled":0,"sched_idle":0,"reason":"%s","ts":%d}\n' \
-		"$TARGET_W" "$_self_w" "$_cpu_c" "$_bat_c" "$DUR_MIN" "$_reason" "$_now")"
+	_json="$(printf '{"running":0,"mode":"%s","target_w":%s,"target_temp_c":%d,"actual_w":%s,"duty_pct":0,"cpu_c":%d,"bat_c":%d,"rem_sec":0,"dur_min":%d,"cores":%d,"workload":"%s","max_bat_c":%d,"max_cpu_c":%d,"min_bat_pct":%d,"usb_only":%d,"keep_awake":%d,"throttled":0,"sched_idle":0,"reason":"%s","ts":%d}' \
+		"$MODE" "$TARGET_W" "$TARGET_TEMP_C" "$_self_w" "$_cpu_c" "$_bat_c" "$DUR_MIN" \
+		"$CORES" "$WORKLOAD" "$MAX_BAT_C" "$MAX_CPU_C" "$MIN_BAT_PCT" \
+		"$USB_ONLY" "$KEEP_AWAKE" "$_reason" "$_now")"
 	printf '%s\n' "$_json" > "${OUT}.tmp.$$" && mv -f "${OUT}.tmp.$$" "$OUT"
 	printf '%s\n' "$_json"
+}
+
+notify_or_refresh() {
+	_p="$(alive_pid || :)"
+	if [ -n "$_p" ]; then
+		kill -HUP "$_p" 2>/dev/null || :
+		usleep 180000 2>/dev/null || sleep 1
+		if [ -r "$OUT" ]; then
+			cat "$OUT"
+		else
+			read_stopped_json ""
+		fi
+	else
+		read_stopped_json ""
+	fi
 }
 
 do_stop() {
@@ -120,26 +235,35 @@ do_stop() {
 
 do_start() {
 	if [ -n "${2:-}" ] || [ -n "${3:-}" ]; then
-		save_conf "${2:-$TARGET_W}" "${3:-$DUR_MIN}"
+		[ -n "${2:-}" ] && TARGET_W="$2"
+		[ -n "${3:-}" ] && DUR_MIN="$3"
+		save_conf
 	fi
 	_p="$(alive_pid || :)"
 	if [ -n "$_p" ]; then
-		kill -HUP "$_p" 2>/dev/null || :
-		usleep 150000 2>/dev/null || sleep 1
-		[ -r "$OUT" ] && cat "$OUT" || read_stopped_json ""
+		notify_or_refresh
 		return 0
 	fi
 	[ -x "$BIN" ] || { echo '{"running":0,"reason":"未安装核心组件"}' >&2; exit 1; }
-	"$BIN" "$TARGET_W" "$DUR_MIN" </dev/null >/dev/null 2>&1 9>&- &
+	rm -f "$OUT" 2>/dev/null || :
+	"$BIN" </dev/null >/dev/null 2>&1 9>&- &
+	_pid=$!
 	_w=0
-	while [ "$_w" -lt 10 ]; do
+	while [ "$_w" -lt 15 ]; do
 		if [ -r "$OUT" ] && grep -q '"running":1' "$OUT" 2>/dev/null; then
+			break
+		fi
+		if ! kill -0 "$_pid" 2>/dev/null; then
 			break
 		fi
 		usleep 60000 2>/dev/null || sleep 1
 		_w=$((_w + 1))
 	done
-	[ -r "$OUT" ] && cat "$OUT" || read_stopped_json ""
+	if [ -r "$OUT" ]; then
+		cat "$OUT"
+	else
+		read_stopped_json ""
+	fi
 }
 
 exec 9>"$LOCK"
@@ -172,18 +296,41 @@ case "$ACTION" in
 		fi
 		;;
 	set)
-		save_conf "${2:-$TARGET_W}" "${3:-$DUR_MIN}"
-		_p="$(alive_pid || :)"
-		if [ -n "$_p" ]; then
-			kill -HUP "$_p" 2>/dev/null || :
-			usleep 150000 2>/dev/null || sleep 1
-			[ -r "$OUT" ] && cat "$OUT" || read_stopped_json ""
-		else
-			read_stopped_json ""
-		fi
+		[ -n "${2:-}" ] && TARGET_W="$2"
+		[ -n "${3:-}" ] && DUR_MIN="$3"
+		save_conf
+		notify_or_refresh
+		;;
+	set-kv)
+		_k="${2:-}"
+		_v="${3:-}"
+		case "$_k" in
+			MODE)          MODE="$_v" ;;
+			TARGET_W)      TARGET_W="$_v" ;;
+			TARGET_TEMP_C) TARGET_TEMP_C="$_v" ;;
+			DUR_MIN)       DUR_MIN="$_v" ;;
+			CORES)         CORES="$_v" ;;
+			WORKLOAD)      WORKLOAD="$_v" ;;
+			MAX_BAT_C)     MAX_BAT_C="$_v" ;;
+			MAX_CPU_C)     MAX_CPU_C="$_v" ;;
+			MIN_BAT_PCT)   MIN_BAT_PCT="$_v" ;;
+			USB_ONLY)      USB_ONLY="$_v" ;;
+			KEEP_AWAKE)    KEEP_AWAKE="$_v" ;;
+			*)
+				echo "unknown key: $_k" >&2
+				exit 1
+				;;
+		esac
+		save_conf
+		notify_or_refresh
+		;;
+	reset)
+		set_defaults
+		save_conf
+		notify_or_refresh
 		;;
 	*)
-		echo "usage: $0 {status|start [w] [dur]|stop|toggle <1|0>|set <w> <dur>}" >&2
+		echo "usage: $0 {status|start [w] [dur]|stop|toggle <1|0>|set <w> <dur>|set-kv <KEY> <VAL>|reset}" >&2
 		exit 1
 		;;
 esac

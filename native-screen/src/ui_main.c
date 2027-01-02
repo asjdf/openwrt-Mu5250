@@ -37,7 +37,7 @@
 #define st_mtim st_mtimespec
 #endif
 
-#define NUM_PAGES 5
+#define NUM_PAGES 6
 #define MAX_NOTIFS 24
 #define MAX_DISMISSED_NOTIFS 192
 #define MAX_READ_SMS 256
@@ -218,9 +218,19 @@ enum {
     ACT_DNS_KB_CANCEL,
     ACT_DNS_KB_DELETE,
     ACT_WARMER_TOGGLE,
+    ACT_WARMER_MODE,
     ACT_WARMER_POWER_STEP,
     ACT_WARMER_POWER_PRESET,
     ACT_WARMER_DUR,
+    ACT_WARMER_WORKLOAD,
+    ACT_WARMER_WORKLOAD_CYCLE,
+    ACT_WARMER_CORES,
+    ACT_WARMER_MAX_BAT,
+    ACT_WARMER_MAX_CPU,
+    ACT_WARMER_MIN_BAT,
+    ACT_WARMER_USB_ONLY,
+    ACT_WARMER_KEEP_AWAKE,
+    ACT_WARMER_RESET,
 };
 
 static const int NR_BAND_LIST[]  = { 1, 3, 5, 8, 20, 28, 38, 40, 41, 77, 78, 79 };
@@ -1454,6 +1464,13 @@ static int draw_main_statusbar(gfx_ctx_t *g, const u60_state_t *s, const gfx_the
         gfx_round_rect(g, ox, cy - 7, ow, 13, 3, oc, th->is_light ? 40 : 50, oc, th->is_light ? 170 : 190);
         gfx_text_vcenter(g, FONT_NUM, 9, ox + ow / 2, cy, "OC", oc, 255, ALIGN_CENTER);
         rx = ox - 4;
+    }
+    if (s->warmer_running && rx > 92) {
+        gfx_col_t wc = RGB(249, 115, 22);
+        int ww = 18, wx = rx - ww;
+        gfx_round_rect(g, wx, cy - 7, ww, 13, 3, wc, th->is_light ? 42 : 52, wc, th->is_light ? 175 : 195);
+        gfx_text_vcenter(g, FONT_UI, 9, wx + ww / 2, cy, "暖", wc, 255, ALIGN_CENTER);
+        rx = wx - 4;
     }
     return rx;
 }
@@ -3890,14 +3907,21 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
     gfx_text_vcenter(g, FONT_UI, 13, 38, 598, "热", hc, 255, ALIGN_CENTER);
     gfx_text_vcenter(g, FONT_UI, 14, 64, 592, "暖手宝", th->txt_main, 255, ALIGN_LEFT);
     gfx_ios_switch_busy(g, 258, 587, 38, 22, s->warmer_running, hw_busy, now_ms);
-    if (s->warmer_running)
-        snprintf(buf, sizeof(buf), "运行中 · %.1fW / 目标 %.1fW · 电池 %d°C",
-                 s->warmer_actual_w, s->warmer_target_w, s->warmer_bat_c);
-    else
-        snprintf(buf, sizeof(buf), "低优先级 CPU 控温发热 · 目标 %.1fW", s->warmer_target_w);
+    if (s->warmer_running) {
+        if (s->warmer_mode == 1)
+            snprintf(buf, sizeof(buf), "%.1fW · 恒温 %d°C · 电池 %d°C",
+                     s->warmer_actual_w, s->warmer_target_temp_c, s->warmer_bat_c);
+        else
+            snprintf(buf, sizeof(buf), "%.1fW / 目标 %.1fW · 电池 %d°C",
+                     s->warmer_actual_w, s->warmer_target_w, s->warmer_bat_c);
+    } else if (s->warmer_mode == 1) {
+        snprintf(buf, sizeof(buf), "极低优先级控温发热 · 恒温 %d°C", s->warmer_target_temp_c);
+    } else {
+        snprintf(buf, sizeof(buf), "极低优先级控温发热 · 目标 %.1fW", s->warmer_target_w);
+    }
     utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 11, 272);
     gfx_text_vcenter(g, FONT_UI, 11, 22, 628, buf, s->warmer_running ? hc : th->txt_sub, 235, ALIGN_LEFT);
-    gfx_hit_add(g, 10, 564, 236, 84, ACT_OPEN_SUB, SUB_WARMER);
+    gfx_hit_add(g, 10, 564, 236, 84, ACT_GOTO_PAGE, 5);
     gfx_hit_add(g, 246, 564, 64, 84, ACT_WARMER_TOGGLE, 0);
     return 656;
 }
@@ -3907,123 +3931,110 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
  * ============================================================================ */
 static int draw_sub_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
 {
-    char buf[96], v1[24];
-    int hw_busy = ms_before(now_ms, s->warmer_pend_until);
-    gfx_col_t warm_c = RGB(249, 115, 22);
+    gfx_col_t warm_c  = RGB(249, 115, 22);
+    gfx_col_t blue_c  = RGB(59, 130, 246);
+    gfx_col_t blue_bc = RGB(96, 165, 250);
     gfx_col_t pill_bg = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
     int pill_a  = th->is_light ? 14 : 20;
     int pill_ba = th->is_light ? 28 : 30;
+    int div_a   = th->is_light ? 24 : 28;
 
-    /* Card 1: Live Wattage & Thermal Hero (y=72, h=132) */
-    int y = 72;
-    gfx_glass_card(g, 10, y, 300, 132, 16, s->warmer_running);
-    int tw = gfx_text_vcenter(g, FONT_UI, 15, 22, y + 22, "暖手宝", th->txt_main, 255, ALIGN_LEFT);
-
-    const char *st_lbl = !s->warmer_running ? "已关闭" : (s->warmer_throttled ? "温控降频" : "运行中");
-    gfx_col_t st_col   = !s->warmer_running ? th->txt_muted : (s->warmer_throttled ? th->warn : warm_c);
-    int px = 22 + tw + 8;
-    int pw = gfx_text_width(FONT_UI, 10, st_lbl) + 14;
-    if (pw < 44) pw = 44;
-    gfx_round_rect(g, px, y + 13, pw, 18, 9, st_col, th->is_light ? 34 : 48, st_col, th->is_light ? 130 : 155);
-    gfx_text_vcenter(g, FONT_UI, 10, px + pw / 2, y + 22, st_lbl, st_col, 255, ALIGN_CENTER);
-
-    gfx_ios_switch_busy(g, 256, y + 11, 42, 22, s->warmer_running, hw_busy, now_ms);
-    gfx_hit_add(g, 232, y, 78, 42, ACT_WARMER_TOGGLE, 0);
-
-    snprintf(v1, sizeof(v1), "%.1f", s->warmer_actual_w);
-    gfx_val_unit(g, 22, y + 60, v1, 28, s->warmer_running ? warm_c : th->txt_main, 4, "W", 13, th->txt_muted, ALIGN_LEFT);
-
-    if (s->warmer_running) {
-        if (s->warmer_duty_pct >= 99 && s->warmer_actual_w + 0.3 < s->warmer_target_w)
-            snprintf(buf, sizeof(buf), "已达满载 · 目标 %.1fW", s->warmer_target_w);
-        else
-            snprintf(buf, sizeof(buf), "目标 %.1fW · 负载 %d%%", s->warmer_target_w, s->warmer_duty_pct);
-        gfx_text_vcenter(g, FONT_UI, 11, 298, y + 54, buf, th->txt_sub, 240, ALIGN_RIGHT);
-    } else if (s->warmer_reason[0]) {
-        snprintf(buf, sizeof(buf), "上次停止：%s", s->warmer_reason);
-        gfx_text_vcenter(g, FONT_UI, 11, 298, y + 54, buf, th->warn, 240, ALIGN_RIGHT);
-    } else {
-        snprintf(buf, sizeof(buf), "待机 · 目标 %.1fW", s->warmer_target_w);
-        gfx_text_vcenter(g, FONT_UI, 11, 298, y + 54, buf, th->txt_muted, 230, ALIGN_RIGHT);
-    }
-
-    char t_bat[24], t_cpu[24], t_rem[24];
-    snprintf(t_bat, sizeof(t_bat), "%d°C", s->warmer_bat_c);
-    snprintf(t_cpu, sizeof(t_cpu), "%d°C", s->warmer_cpu_c);
-    if (!s->warmer_running) {
-        snprintf(t_rem, sizeof(t_rem), "待机");
-    } else if (s->warmer_dur_min == 0) {
-        snprintf(t_rem, sizeof(t_rem), "不限时");
-    } else {
-        int r = s->warmer_rem_sec > 0 ? s->warmer_rem_sec : 0;
-        snprintf(t_rem, sizeof(t_rem), "%02d:%02d", r / 60, r % 60);
-    }
-    const char *tl[3] = { "电池温度", "CPU 温度", "剩余时间" };
-    const char *tv[3] = { t_bat, t_cpu, t_rem };
-    for (int i = 0; i < 3; i++) {
-        int tx = 20 + i * 96;
-        gfx_round_rect(g, tx, y + 78, 88, 42, 10, pill_bg, pill_a, pill_bg, pill_ba);
-        gfx_text_vcenter(g, FONT_UI, 10, tx + 44, y + 90, tl[i], th->txt_muted, 225, ALIGN_CENTER);
-        gfx_col_t vc = th->txt_main;
-        if (i == 0 && s->warmer_bat_c >= 40) vc = th->warn;
-        if (i == 1 && s->warmer_cpu_c >= 72) vc = th->warn;
-        gfx_text_vcenter(g, (i == 2 && (!s->warmer_running || s->warmer_dur_min == 0)) ? FONT_UI : FONT_NUM,
-                         13, tx + 44, y + 107, tv[i], vc, 255, ALIGN_CENTER);
-    }
-
-    /* Card 2: Target Power Selector (y=214, h=118) */
-    y = 214;
-    gfx_glass_card(g, 10, y, 300, 118, 16, 0);
-    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 19, "预期功耗", th->txt_main, 255, ALIGN_LEFT);
-    gfx_text_vcenter(g, FONT_UI, 10, 298, y + 19, "范围 3.0 - 8.0 W", th->txt_muted, 225, ALIGN_RIGHT);
-
-    gfx_round_rect(g, 22, y + 34, 78, 36, 10, pill_bg, pill_a + 4, pill_bg, pill_ba);
-    gfx_text_vcenter(g, FONT_NUM, 13, 61, y + 52, "- 0.5W", th->txt_main, 255, ALIGN_CENTER);
-    gfx_hit_add(g, 22, y + 32, 78, 40, ACT_WARMER_POWER_STEP, -1);
-
-    snprintf(buf, sizeof(buf), "%.1f W", s->warmer_target_w);
-    gfx_text_vcenter(g, FONT_NUM, 20, 160, y + 52, buf, warm_c, 255, ALIGN_CENTER);
-
-    gfx_round_rect(g, 220, y + 34, 78, 36, 10, pill_bg, pill_a + 4, pill_bg, pill_ba);
-    gfx_text_vcenter(g, FONT_NUM, 13, 259, y + 52, "+ 0.5W", th->txt_main, 255, ALIGN_CENTER);
-    gfx_hit_add(g, 220, y + 32, 78, 40, ACT_WARMER_POWER_STEP, 1);
-
-    static const double pw_vals[4] = { 3.5, 4.5, 5.5, 7.0 };
-    static const char *const pw_lbls[4] = { "3.5W", "4.5W", "5.5W", "7.0W" };
+    /* Card 1: Cores & Workload Engine (y=66, h=154) */
+    int y = 66;
+    gfx_glass_card(g, 10, y, 300, 154, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 19, "参与计算的 CPU 核心数", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 10, 298, y + 19, "极低优先级不抢网速", th->txt_muted, 225, ALIGN_RIGHT);
+    static const char *const cr_lbls[4] = { "1 核", "2 核", "3 核", "4 核" };
     for (int i = 0; i < 4; i++) {
         int bx = 21 + i * 71;
-        double diff = s->warmer_target_w - pw_vals[i];
-        int on = (diff > -0.05 && diff < 0.05);
-        gfx_round_rect(g, bx, y + 80, 65, 28, 9,
+        int on = (s->warmer_cores == i + 1);
+        gfx_round_rect(g, bx, y + 34, 65, 34, 9,
                        on ? warm_c : pill_bg, on ? 235 : pill_a,
                        on ? warm_c : pill_bg, on ? 255 : pill_ba);
-        gfx_text_vcenter(g, FONT_NUM, 11, bx + 32, y + 94, pw_lbls[i],
+        gfx_text_vcenter(g, FONT_UI, 12, bx + 32, y + 51, cr_lbls[i],
                          on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
-        gfx_hit_add(g, bx, y + 78, 65, 32, ACT_WARMER_POWER_PRESET, i);
+        gfx_hit_add(g, bx, y + 32, 65, 38, ACT_WARMER_CORES, i + 1);
+    }
+    gfx_fill_rect(g, 22, y + 78, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 95, "发热强度（计算引擎）", th->txt_main, 255, ALIGN_LEFT);
+    static const char *const wl_lbls[3] = { "柔和", "均衡", "强力 NEON" };
+    for (int i = 0; i < 3; i++) {
+        int bx = 22 + i * 94;
+        int on = (s->warmer_workload == i);
+        gfx_round_rect(g, bx, y + 112, 88, 32, 9,
+                       on ? warm_c : pill_bg, on ? 235 : pill_a,
+                       on ? warm_c : pill_bg, on ? 255 : pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 11, bx + 44, y + 128, wl_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 110, 88, 36, ACT_WARMER_WORKLOAD, i);
     }
 
-    /* Card 3: Auto-Off Timer & Safety (y=342, h=110) */
-    y = 342;
-    gfx_glass_card(g, 10, y, 300, 110, 16, 0);
-    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 19, "定时自动关闭", th->txt_main, 255, ALIGN_LEFT);
-
-    static const int d_vals[4] = { 15, 30, 60, 0 };
-    static const char *const d_lbls[4] = { "15分", "30分", "60分", "不限时" };
+    /* Card 2: Thermal Safety Limits (y=230, h=154) */
+    y = 230;
+    gfx_glass_card(g, 10, y, 300, 154, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 19, "电池最高温度（到达自动停止）", th->txt_main, 255, ALIGN_LEFT);
+    static const int mb_vals[4] = { 38, 40, 42, 44 };
+    static const char *const mb_lbls[4] = { "38°C", "40°C", "42°C", "44°C" };
     for (int i = 0; i < 4; i++) {
         int bx = 21 + i * 71;
-        int on = (s->warmer_dur_min == d_vals[i]);
-        gfx_round_rect(g, bx, y + 36, 65, 32, 9,
-                       on ? RGB(59, 130, 246) : pill_bg, on ? 235 : pill_a,
-                       on ? RGB(96, 165, 250) : pill_bg, on ? 120 : pill_ba);
-        gfx_text_vcenter(g, FONT_UI, 11, bx + 32, y + 52, d_lbls[i],
+        int on = (s->warmer_max_bat_c == mb_vals[i]);
+        gfx_round_rect(g, bx, y + 34, 65, 34, 9,
+                       on ? blue_c : pill_bg, on ? 235 : pill_a,
+                       on ? blue_bc : pill_bg, on ? 140 : pill_ba);
+        gfx_text_vcenter(g, FONT_NUM, 12, bx + 32, y + 51, mb_lbls[i],
                          on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
-        gfx_hit_add(g, bx, y + 34, 65, 36, ACT_WARMER_DUR, i);
+        gfx_hit_add(g, bx, y + 32, 65, 38, ACT_WARMER_MAX_BAT, i);
+    }
+    gfx_fill_rect(g, 22, y + 78, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 95, "芯片最高温度（到达自动停止）", th->txt_main, 255, ALIGN_LEFT);
+    static const int mc_vals[4] = { 65, 72, 78, 82 };
+    static const char *const mc_lbls[4] = { "65°C", "72°C", "78°C", "82°C" };
+    for (int i = 0; i < 4; i++) {
+        int bx = 21 + i * 71;
+        int on = (s->warmer_max_cpu_c == mc_vals[i]);
+        gfx_round_rect(g, bx, y + 112, 65, 32, 9,
+                       on ? blue_c : pill_bg, on ? 235 : pill_a,
+                       on ? blue_bc : pill_bg, on ? 140 : pill_ba);
+        gfx_text_vcenter(g, FONT_NUM, 12, bx + 32, y + 128, mc_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 110, 65, 36, ACT_WARMER_MAX_CPU, i);
     }
 
-    gfx_text_vcenter(g, FONT_UI, 10, 160, y + 88,
-                     "SCHED_IDLE 极低优先级 · 电池≥43°C 或 ≤20% 自动保护",
-                     th->txt_muted, 215, ALIGN_CENTER);
-    return y + 118;
+    /* Card 3: Low Battery Cutoff & USB-Only Guard (y=394, h=146) */
+    y = 394;
+    gfx_glass_card(g, 10, y, 300, 146, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 19, "低电量自动停机阈值", th->txt_main, 255, ALIGN_LEFT);
+    static const int mp_vals[4] = { 15, 20, 30, 50 };
+    static const char *const mp_lbls[4] = { "15%", "20%", "30%", "50%" };
+    for (int i = 0; i < 4; i++) {
+        int bx = 21 + i * 71;
+        int on = (s->warmer_min_bat_pct == mp_vals[i]);
+        gfx_round_rect(g, bx, y + 34, 65, 34, 9,
+                       on ? blue_c : pill_bg, on ? 235 : pill_a,
+                       on ? blue_bc : pill_bg, on ? 140 : pill_ba);
+        gfx_text_vcenter(g, FONT_NUM, 12, bx + 32, y + 51, mp_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 32, 65, 38, ACT_WARMER_MIN_BAT, i);
+    }
+    gfx_fill_rect(g, 22, y + 80, 276, 1, pill_bg, div_a);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 102, "仅插电时运行", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 10, 22, y + 122, "拔掉充电器后自动停止，保护电池续航", th->txt_muted, 220, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 102, 42, 22, s->warmer_usb_only, 0, now_ms);
+    gfx_hit_add(g, 10, y + 80, 300, 66, ACT_WARMER_USB_ONLY, 0);
+
+    /* Card 4: Keep Awake & Reset Defaults (y=550, h=132) */
+    y = 550;
+    gfx_glass_card(g, 10, y, 300, 132, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 13, 22, y + 24, "息屏后保持暖手", th->txt_main, 255, ALIGN_LEFT);
+    gfx_text_vcenter(g, FONT_UI, 10, 22, y + 44, "防止系统自动休眠中断发热，关停自动释放", th->txt_muted, 220, ALIGN_LEFT);
+    gfx_ios_switch_busy(g, 256, y + 23, 42, 22, s->warmer_keep_awake, 0, now_ms);
+    gfx_hit_add(g, 10, y, 300, 68, ACT_WARMER_KEEP_AWAKE, 0);
+
+    gfx_fill_rect(g, 22, y + 70, 276, 1, pill_bg, div_a);
+    gfx_round_rect(g, 22, y + 82, 276, 38, 11, pill_bg, pill_a + 4, pill_bg, pill_ba);
+    gfx_text_vcenter(g, FONT_UI, 12, 160, y + 101, "恢复默认配置", th->txt_main, 250, ALIGN_CENTER);
+    gfx_hit_add(g, 22, y + 80, 276, 42, ACT_WARMER_RESET, 0);
+    return y + 142;
 }
 
 static int draw_sub_settings(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
@@ -4890,16 +4901,186 @@ static void draw_page_openclash(gfx_ctx_t *g, const u60_state_t *s, uint32_t now
     }
 }
 
+static void draw_page_warmer(gfx_ctx_t *g, const u60_state_t *s, uint32_t now_ms, const gfx_theme_t *th)
+{
+    char buf[96], v1[24];
+    int hw_busy = ms_before(now_ms, s->warmer_pend_until);
+    gfx_col_t warm_c  = RGB(249, 115, 22);
+    gfx_col_t blue_c  = RGB(59, 130, 246);
+    gfx_col_t blue_bc = RGB(96, 165, 250);
+    gfx_col_t pill_bg = th->is_light ? RGB(15, 23, 42) : RGB(255, 255, 255);
+    int pill_a  = th->is_light ? 14 : 20;
+    int pill_ba = th->is_light ? 28 : 30;
+    int temp_mode = (s->warmer_mode == 1);
+
+    /* Card 1: Live Hero & Telemetry (y=34, h=124) */
+    int y = 34;
+    gfx_glass_card(g, 10, y, 300, 124, 16, s->warmer_running);
+    int tw = gfx_text_vcenter(g, FONT_UI, 14, 22, y + 18, "暖手宝", th->txt_main, 255, ALIGN_LEFT);
+
+    const char *st_lbl = !s->warmer_running ? "已关闭"
+                       : (s->warmer_throttled ? "温控降频" : (temp_mode ? "恒温中" : "运行中"));
+    gfx_col_t st_col   = !s->warmer_running ? th->txt_muted : (s->warmer_throttled ? th->warn : warm_c);
+    int px = 22 + tw + 8;
+    int pw = gfx_text_width(FONT_UI, 10, st_lbl) + 14;
+    if (pw < 44) pw = 44;
+    gfx_round_rect(g, px, y + 9, pw, 18, 9, st_col, th->is_light ? 34 : 48, st_col, th->is_light ? 130 : 155);
+    gfx_text_vcenter(g, FONT_UI, 10, px + pw / 2, y + 18, st_lbl, st_col, 255, ALIGN_CENTER);
+
+    gfx_ios_switch_busy(g, 256, y + 9, 42, 22, s->warmer_running, hw_busy, now_ms);
+    gfx_hit_add(g, 232, y, 78, 42, ACT_WARMER_TOGGLE, 0);
+
+    if (temp_mode) {
+        snprintf(v1, sizeof(v1), "%d", s->warmer_bat_c);
+        gfx_val_unit(g, 22, y + 52, v1, 26, s->warmer_running ? warm_c : th->txt_main, 3, "°C", 13, th->txt_muted, ALIGN_LEFT);
+        if (s->warmer_running)
+            snprintf(buf, sizeof(buf), "目标 %d°C · 当前 %.1fW", s->warmer_target_temp_c, s->warmer_actual_w);
+        else if (s->warmer_reason[0])
+            snprintf(buf, sizeof(buf), "上次停止：%s", s->warmer_reason);
+        else
+            snprintf(buf, sizeof(buf), "待机 · 恒温 %d°C", s->warmer_target_temp_c);
+    } else {
+        snprintf(v1, sizeof(v1), "%.1f", s->warmer_actual_w);
+        gfx_val_unit(g, 22, y + 52, v1, 26, s->warmer_running ? warm_c : th->txt_main, 4, "W", 13, th->txt_muted, ALIGN_LEFT);
+        if (s->warmer_running) {
+            if (s->warmer_duty_pct >= 99 && s->warmer_actual_w + 0.3 < s->warmer_target_w)
+                snprintf(buf, sizeof(buf), "已达满载 · 目标 %.1fW", s->warmer_target_w);
+            else
+                snprintf(buf, sizeof(buf), "目标 %.1fW · 负载 %d%%", s->warmer_target_w, s->warmer_duty_pct);
+        } else if (s->warmer_reason[0]) {
+            snprintf(buf, sizeof(buf), "上次停止：%s", s->warmer_reason);
+        } else {
+            snprintf(buf, sizeof(buf), "待机 · 目标 %.1fW", s->warmer_target_w);
+        }
+    }
+    gfx_col_t sub_c = (!s->warmer_running && s->warmer_reason[0]) ? th->warn
+                    : (s->warmer_running ? th->txt_sub : th->txt_muted);
+    utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 11, 178);
+    gfx_text_vcenter(g, FONT_UI, 11, 298, y + 50, buf, sub_c, 240, ALIGN_RIGHT);
+
+    char t_bat[24], t_cpu[24], t_rem[24];
+    snprintf(t_bat, sizeof(t_bat), "%d°C", s->warmer_bat_c);
+    snprintf(t_cpu, sizeof(t_cpu), "%d°C", s->warmer_cpu_c);
+    if (!s->warmer_running) {
+        snprintf(t_rem, sizeof(t_rem), "未运行");
+    } else if (s->warmer_dur_min == 0) {
+        snprintf(t_rem, sizeof(t_rem), "不限时");
+    } else {
+        int r = s->warmer_rem_sec > 0 ? s->warmer_rem_sec : 0;
+        snprintf(t_rem, sizeof(t_rem), "%02d:%02d", r / 60, r % 60);
+    }
+    const char *tl[3] = { "电池温度", "CPU 温度", "剩余时间" };
+    const char *tv[3] = { t_bat, t_cpu, t_rem };
+    for (int i = 0; i < 3; i++) {
+        int tx = 22 + i * 94;
+        gfx_round_rect(g, tx, y + 76, 88, 40, 10, pill_bg, pill_a, pill_bg, pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 10, tx + 44, y + 88, tl[i], th->txt_muted, 225, ALIGN_CENTER);
+        gfx_col_t vc = th->txt_main;
+        if (i == 0 && s->warmer_bat_c >= s->warmer_max_bat_c - 2) vc = th->warn;
+        if (i == 1 && s->warmer_cpu_c >= s->warmer_max_cpu_c - 6) vc = th->warn;
+        gfx_text_vcenter(g, (i == 2 && (!s->warmer_running || s->warmer_dur_min == 0)) ? FONT_UI : FONT_NUM,
+                         13, tx + 44, y + 105, tv[i], vc, 255, ALIGN_CENTER);
+    }
+
+    /* Card 2: Mode Toggle + Target Stepper + Presets (y=166, h=144) */
+    y = 166;
+    gfx_glass_card(g, 10, y, 300, 144, 16, 0);
+    const char *ml[2] = { "定功率", "恒温模式" };
+    for (int i = 0; i < 2; i++) {
+        int mx = 22 + i * 142;
+        int on = (temp_mode == i);
+        gfx_round_rect(g, mx, y + 10, 134, 28, 9,
+                       on ? warm_c : pill_bg, on ? 235 : pill_a,
+                       on ? warm_c : pill_bg, on ? 255 : pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 12, mx + 67, y + 24, ml[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, mx, y + 8, 134, 32, ACT_WARMER_MODE, i);
+    }
+
+    gfx_round_rect(g, 22, y + 48, 72, 38, 10, pill_bg, pill_a + 4, pill_bg, pill_ba);
+    gfx_text_vcenter(g, FONT_NUM, 12, 58, y + 67, temp_mode ? "- 1°C" : "- 0.5W", th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 22, y + 46, 72, 42, ACT_WARMER_POWER_STEP, -1);
+
+    if (temp_mode) snprintf(buf, sizeof(buf), "%d °C", s->warmer_target_temp_c);
+    else           snprintf(buf, sizeof(buf), "%.1f W", s->warmer_target_w);
+    gfx_text_vcenter(g, FONT_NUM, 21, 160, y + 67, buf, warm_c, 255, ALIGN_CENTER);
+
+    gfx_round_rect(g, 226, y + 48, 72, 38, 10, pill_bg, pill_a + 4, pill_bg, pill_ba);
+    gfx_text_vcenter(g, FONT_NUM, 12, 262, y + 67, temp_mode ? "+ 1°C" : "+ 0.5W", th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 226, y + 46, 72, 42, ACT_WARMER_POWER_STEP, 1);
+
+    static const double pw_vals[4] = { 3.5, 4.5, 5.5, 7.0 };
+    static const char *const pw_lbls[4] = { "3.5W", "4.5W", "5.5W", "7.0W" };
+    static const int tp_vals[4] = { 34, 37, 39, 41 };
+    static const char *const tp_lbls[4] = { "34°C", "37°C", "39°C", "41°C" };
+    for (int i = 0; i < 4; i++) {
+        int bx = 21 + i * 71;
+        int on;
+        if (temp_mode) {
+            on = (s->warmer_target_temp_c == tp_vals[i]);
+        } else {
+            double diff = s->warmer_target_w - pw_vals[i];
+            on = (diff > -0.05 && diff < 0.05);
+        }
+        gfx_round_rect(g, bx, y + 96, 65, 34, 9,
+                       on ? warm_c : pill_bg, on ? 235 : pill_a,
+                       on ? warm_c : pill_bg, on ? 255 : pill_ba);
+        gfx_text_vcenter(g, FONT_NUM, 11, bx + 32, y + 113, temp_mode ? tp_lbls[i] : pw_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 94, 65, 38, ACT_WARMER_POWER_PRESET, i);
+    }
+
+    /* Card 3: Quick Timer & Active Summary (y=318, h=86) */
+    y = 318;
+    gfx_glass_card(g, 10, y, 300, 86, 16, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 22, y + 16, "定时关闭", th->txt_main, 255, ALIGN_LEFT);
+    const char *wl_short = (s->warmer_workload == 0) ? "柔和"
+                         : (s->warmer_workload == 2 ? "强力NEON" : "均衡");
+    if (s->warmer_usb_only)
+        snprintf(buf, sizeof(buf), "%d核 · %s · 仅插电", s->warmer_cores, wl_short);
+    else
+        snprintf(buf, sizeof(buf), "%d核 · %s · 限%d°C", s->warmer_cores, wl_short, s->warmer_max_bat_c);
+    utf8_fit_px(buf, sizeof(buf), buf, FONT_UI, 10, 204);
+    gfx_text_vcenter(g, FONT_UI, 10, 298, y + 16, buf, th->txt_muted, 225, ALIGN_RIGHT);
+
+    static const int d_vals[4] = { 15, 30, 60, 0 };
+    static const char *const d_lbls[4] = { "15分", "30分", "60分", "不限时" };
+    for (int i = 0; i < 4; i++) {
+        int bx = 21 + i * 71;
+        int on = (s->warmer_dur_min == d_vals[i]);
+        gfx_round_rect(g, bx, y + 36, 65, 34, 9,
+                       on ? blue_c : pill_bg, on ? 235 : pill_a,
+                       on ? blue_bc : pill_bg, on ? 140 : pill_ba);
+        gfx_text_vcenter(g, FONT_UI, 11, bx + 32, y + 53, d_lbls[i],
+                         on ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+        gfx_hit_add(g, bx, y + 34, 65, 38, ACT_WARMER_DUR, i);
+    }
+
+    /* Row 4: Workload Quick Cycle & Advanced Config (y=412, h=42) */
+    y = 412;
+    int is_neon = (s->warmer_workload == 2);
+    const char *wb_lbl = (s->warmer_workload == 0) ? "强度：柔和"
+                       : (is_neon ? "强度：强力" : "强度：均衡");
+    gfx_glass_card(g, 10, y, 146, 42, 13, is_neon);
+    gfx_text_vcenter(g, FONT_UI, 12, 83, y + 21, wb_lbl, is_neon ? warm_c : th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 10, y, 146, 42, ACT_WARMER_WORKLOAD_CYCLE, 0);
+
+    gfx_glass_card(g, 164, y, 146, 42, 13, 0);
+    gfx_text_vcenter(g, FONT_UI, 12, 237, y + 21, "更多配置 ›", th->txt_main, 255, ALIGN_CENTER);
+    gfx_hit_add(g, 164, y, 146, 42, ACT_OPEN_SUB, SUB_WARMER);
+}
+
 static void draw_main_page(gfx_ctx_t *g, int page, const u60_state_t *s, const ui_nav_t *nv,
                            uint32_t now_ms, const gfx_theme_t *th)
 {
-    /* Main Carousel Order (NUM_PAGES = 5): 0=网络, 1=首页 (Default Center), 2=WiFi, 3=私网, 4=OpenClash */
+    /* Main Carousel Order (NUM_PAGES = 6): 0=网络, 1=首页 (Default Center), 2=WiFi, 3=私网, 4=OpenClash, 5=暖手宝 */
     switch (page) {
     case 0: draw_page_network(g, s, nv, now_ms, th); break;
     case 1: draw_page_home(g, s, th); break;
     case 2: draw_page_wifi(g, s, nv, now_ms, th); break;
     case 3: draw_page_corp(g, s, now_ms, th); break;
-    default: draw_page_openclash(g, s, now_ms, th); break;
+    case 4: draw_page_openclash(g, s, now_ms, th); break;
+    default: draw_page_warmer(g, s, now_ms, th); break;
     }
 }
 
@@ -6972,7 +7153,7 @@ static void draw_subpage(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s, uint3
     case SUB_NETMODE:   title = "网络设置"; break;
     case SUB_NETCTL:    title = "网络控制"; break;
     case SUB_OPENCLASH: title = "OpenClash"; rtag = "测延迟"; ract = ACT_OC_TEST; break;
-    case SUB_WARMER:      title = "暖手宝"; rtag = s->warmer_running ? "停止" : "启动"; ract = ACT_WARMER_TOGGLE; break;
+    case SUB_WARMER:      title = "暖手宝配置"; rtag = s->warmer_running ? "停止" : "启动"; ract = ACT_WARMER_TOGGLE; break;
     case SUB_OC_CONFIGS:
         title = "订阅与配置";
         if (!ms_before(now_ms, s->oc_sub_pend_until)) {
@@ -8685,23 +8866,113 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
         show_toast(nv, next ? "已开启暖手宝（低优先级）" : "已关闭暖手宝", now_ms);
         break;
     }
+    case ACT_WARMER_MODE: {
+        state_act_warmer_set_kv(s, "MODE", param ? "temp" : "power", now_ms);
+        break;
+    }
     case ACT_WARMER_POWER_STEP: {
-        double nw = s->warmer_target_w + (param > 0 ? 0.5 : -0.5);
-        if (nw < 3.0) nw = 3.0;
-        if (nw > 8.0) nw = 8.0;
-        state_act_warmer_set(s, nw, s->warmer_dur_min, now_ms);
+        char vb[24];
+        if (s->warmer_mode == 1) {
+            int cap = s->warmer_max_bat_c - 1;
+            if (cap > 42) cap = 42;
+            int nt = s->warmer_target_temp_c + (param > 0 ? 1 : -1);
+            if (nt < 32) nt = 32;
+            if (nt > cap) {
+                nt = cap;
+                show_toast(nv, "已达电池保护上限，请先调高保护温度", now_ms);
+            }
+            snprintf(vb, sizeof(vb), "%d", nt);
+            state_act_warmer_set_kv(s, "TARGET_TEMP_C", vb, now_ms);
+        } else {
+            double nw = s->warmer_target_w + (param > 0 ? 0.5 : -0.5);
+            if (nw < 3.0) nw = 3.0;
+            if (nw > 8.0) nw = 8.0;
+            snprintf(vb, sizeof(vb), "%.1f", nw);
+            state_act_warmer_set_kv(s, "TARGET_W", vb, now_ms);
+        }
         break;
     }
     case ACT_WARMER_POWER_PRESET: {
         static const double pw_vals[4] = { 3.5, 4.5, 5.5, 7.0 };
-        if (param >= 0 && param < 4)
-            state_act_warmer_set(s, pw_vals[param], s->warmer_dur_min, now_ms);
+        static const int tp_vals[4] = { 34, 37, 39, 41 };
+        char vb[24];
+        if (param >= 0 && param < 4) {
+            if (s->warmer_mode == 1) {
+                int cap = s->warmer_max_bat_c - 1;
+                if (cap > 42) cap = 42;
+                int nt = tp_vals[param];
+                if (nt > cap) {
+                    nt = cap;
+                    show_toast(nv, "已达电池保护上限，请先调高保护温度", now_ms);
+                }
+                snprintf(vb, sizeof(vb), "%d", nt);
+                state_act_warmer_set_kv(s, "TARGET_TEMP_C", vb, now_ms);
+            } else {
+                snprintf(vb, sizeof(vb), "%.1f", pw_vals[param]);
+                state_act_warmer_set_kv(s, "TARGET_W", vb, now_ms);
+            }
+        }
         break;
     }
     case ACT_WARMER_DUR: {
-        static const int d_vals[4] = { 15, 30, 60, 0 };
+        static const char *const d_strs[4] = { "15", "30", "60", "0" };
         if (param >= 0 && param < 4)
-            state_act_warmer_set(s, s->warmer_target_w, d_vals[param], now_ms);
+            state_act_warmer_set_kv(s, "DUR_MIN", d_strs[param], now_ms);
+        break;
+    }
+    case ACT_WARMER_WORKLOAD: {
+        static const char *const wl_strs[3] = { "eco", "balanced", "neon" };
+        if (param >= 0 && param < 3)
+            state_act_warmer_set_kv(s, "WORKLOAD", wl_strs[param], now_ms);
+        break;
+    }
+    case ACT_WARMER_WORKLOAD_CYCLE: {
+        static const char *const wl_strs[3] = { "eco", "balanced", "neon" };
+        static const char *const wl_toasts[3] = { "已切换：柔和模式", "已切换：均衡模式", "已切换：强力 NEON" };
+        int next = (s->warmer_workload + 1) % 3;
+        state_act_warmer_set_kv(s, "WORKLOAD", wl_strs[next], now_ms);
+        show_toast(nv, wl_toasts[next], now_ms);
+        break;
+    }
+    case ACT_WARMER_CORES: {
+        if (param >= 1 && param <= 4) {
+            char vb[8];
+            snprintf(vb, sizeof(vb), "%d", param);
+            state_act_warmer_set_kv(s, "CORES", vb, now_ms);
+        }
+        break;
+    }
+    case ACT_WARMER_MAX_BAT: {
+        static const char *const mb_strs[4] = { "38", "40", "42", "44" };
+        if (param >= 0 && param < 4)
+            state_act_warmer_set_kv(s, "MAX_BAT_C", mb_strs[param], now_ms);
+        break;
+    }
+    case ACT_WARMER_MAX_CPU: {
+        static const char *const mc_strs[4] = { "65", "72", "78", "82" };
+        if (param >= 0 && param < 4)
+            state_act_warmer_set_kv(s, "MAX_CPU_C", mc_strs[param], now_ms);
+        break;
+    }
+    case ACT_WARMER_MIN_BAT: {
+        static const char *const mp_strs[4] = { "15", "20", "30", "50" };
+        if (param >= 0 && param < 4)
+            state_act_warmer_set_kv(s, "MIN_BAT_PCT", mp_strs[param], now_ms);
+        break;
+    }
+    case ACT_WARMER_USB_ONLY: {
+        int next = !s->warmer_usb_only;
+        state_act_warmer_set_kv(s, "USB_ONLY", next ? "1" : "0", now_ms);
+        break;
+    }
+    case ACT_WARMER_KEEP_AWAKE: {
+        int next = !s->warmer_keep_awake;
+        state_act_warmer_set_kv(s, "KEEP_AWAKE", next ? "1" : "0", now_ms);
+        break;
+    }
+    case ACT_WARMER_RESET: {
+        state_act_warmer_reset(s, now_ms);
+        show_toast(nv, "已恢复默认参数", now_ms);
         break;
     }
     case ACT_SPEEDTEST_TOGGLE:
@@ -9293,6 +9564,12 @@ int main(int argc, char **argv)
                 nv.dns_kb_en = 1;
                 snprintf(nv.dns_edit_domain, sizeof(nv.dns_edit_domain), "corp.example");
                 snprintf(nv.dns_edit_ip, sizeof(nv.dns_edit_ip), "10.0.0.1");
+            } else if (dump_page == 137) {
+                nv.page = 5;
+                nv.subpage = SUB_NONE;
+                st.warmer_mode = 1;
+                st.warmer_target_temp_c = 38;
+                st.warmer_workload = 2;
             } else if (dump_page == 130) {
                 nv.subpage = SUB_NETMODE;
                 nv.plmn_manual_tab = 1;
@@ -9581,7 +9858,7 @@ int main(int argc, char **argv)
                                      ((nv.page == 4 && nv.subpage == SUB_NONE) || nv.subpage == SUB_OPENCLASH || nv.subpage == SUB_OC_CONFIGS);
                 state_oc_tick(&st, oc_view_active, 1, now);
                 int warmer_view_active = !nv.in_cover && !nv.locked && !nv.in_shade &&
-                                         (nv.subpage == SUB_WARMER || nv.subpage == SUB_TOOLS);
+                                         ((nv.page == 5 && nv.subpage == SUB_NONE) || nv.subpage == SUB_WARMER || nv.subpage == SUB_TOOLS);
                 state_warmer_tick(&st, warmer_view_active, 1, now);
             }
             if (nv.toast[0] && !ms_before(now, nv.toast_until)) {

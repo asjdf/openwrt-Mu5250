@@ -329,8 +329,17 @@ static void seed_recent_day_labels(u60_state_t *s)
 void state_init(u60_state_t *s)
 {
     memset(s, 0, sizeof(*s));
+    s->warmer_mode = 0;
     s->warmer_target_w = 4.5;
+    s->warmer_target_temp_c = 38;
     s->warmer_dur_min = 30;
+    s->warmer_cores = 4;
+    s->warmer_workload = 1;
+    s->warmer_max_bat_c = 42;
+    s->warmer_max_cpu_c = 78;
+    s->warmer_min_bat_pct = 20;
+    s->warmer_usb_only = 0;
+    s->warmer_keep_awake = 1;
     snprintf(s->operator_zh, sizeof(s->operator_zh), "中国移动");
     snprintf(s->operator_short, sizeof(s->operator_short), "移动");
     snprintf(s->sim_state, sizeof(s->sim_state), "ready");
@@ -873,14 +882,31 @@ static void parse_warmer_cache(u60_state_t *s, uint32_t now_ms)
     }
 
     char v[32];
+    if (json_get(buf, "mode", v, sizeof(v)) && v[0]) {
+        s->warmer_mode = (!strcmp(v, "temp")) ? 1 : 0;
+    }
     if (json_get(buf, "target_w", v, sizeof(v)) && v[0]) s->warmer_target_w = atof(v);
+    s->warmer_target_temp_c = (int)json_get_int(buf, "target_temp_c", s->warmer_target_temp_c);
     if (json_get(buf, "actual_w", v, sizeof(v)) && v[0]) s->warmer_actual_w = atof(v);
     s->warmer_duty_pct  = (int)json_get_int(buf, "duty_pct", s->warmer_duty_pct);
     s->warmer_cpu_c     = (int)json_get_int(buf, "cpu_c", s->warmer_cpu_c);
     s->warmer_bat_c     = (int)json_get_int(buf, "bat_c", s->warmer_bat_c);
     s->warmer_rem_sec   = (int)json_get_int(buf, "rem_sec", 0);
     s->warmer_dur_min   = (int)json_get_int(buf, "dur_min", s->warmer_dur_min);
-    s->warmer_throttled = (int)json_get_int(buf, "throttled", 0);
+    s->warmer_cores     = (int)json_get_int(buf, "cores", s->warmer_cores);
+    if (s->warmer_cores < 1) s->warmer_cores = 1;
+    if (s->warmer_cores > 4) s->warmer_cores = 4;
+    if (json_get(buf, "workload", v, sizeof(v)) && v[0]) {
+        if (!strcmp(v, "eco")) s->warmer_workload = 0;
+        else if (!strcmp(v, "neon")) s->warmer_workload = 2;
+        else s->warmer_workload = 1;
+    }
+    s->warmer_max_bat_c   = (int)json_get_int(buf, "max_bat_c", s->warmer_max_bat_c);
+    s->warmer_max_cpu_c   = (int)json_get_int(buf, "max_cpu_c", s->warmer_max_cpu_c);
+    s->warmer_min_bat_pct = (int)json_get_int(buf, "min_bat_pct", s->warmer_min_bat_pct);
+    s->warmer_usb_only    = (int)json_get_int(buf, "usb_only", s->warmer_usb_only) ? 1 : 0;
+    s->warmer_keep_awake  = (int)json_get_int(buf, "keep_awake", s->warmer_keep_awake) ? 1 : 0;
+    s->warmer_throttled   = (int)json_get_int(buf, "throttled", 0);
     json_get(buf, "reason", s->warmer_reason, sizeof(s->warmer_reason));
 }
 
@@ -3255,6 +3281,93 @@ void state_act_warmer_set(u60_state_t *s, double target_w, int dur_min, uint32_t
     run_bg(cmd);
 }
 
+void state_act_warmer_set_kv(u60_state_t *s, const char *key, const char *val, uint32_t now_ms)
+{
+    if (!s || !key || !val || !key[0] || !val[0]) return;
+    if (!strcmp(key, "MODE")) {
+        s->warmer_mode = (!strcmp(val, "temp")) ? 1 : 0;
+    } else if (!strcmp(key, "TARGET_W")) {
+        double w = atof(val);
+        if (w < 3.0) w = 3.0;
+        if (w > 8.0) w = 8.0;
+        s->warmer_target_w = w;
+    } else if (!strcmp(key, "TARGET_TEMP_C")) {
+        int t = atoi(val);
+        int cap = s->warmer_max_bat_c - 1;
+        if (cap > 42) cap = 42;
+        if (cap < 32) cap = 32;
+        if (t < 32) t = 32;
+        if (t > cap) t = cap;
+        s->warmer_target_temp_c = t;
+    } else if (!strcmp(key, "DUR_MIN")) {
+        int d = atoi(val);
+        if (d != 0 && d != 15 && d != 30 && d != 60) d = 30;
+        int prev = s->warmer_dur_min;
+        s->warmer_dur_min = d;
+        if (s->warmer_running && d != prev)
+            s->warmer_rem_sec = (d > 0) ? (d * 60) : 0;
+    } else if (!strcmp(key, "CORES")) {
+        int cr = atoi(val);
+        if (cr < 1) cr = 1;
+        if (cr > 4) cr = 4;
+        s->warmer_cores = cr;
+    } else if (!strcmp(key, "WORKLOAD")) {
+        if (!strcmp(val, "eco")) s->warmer_workload = 0;
+        else if (!strcmp(val, "neon")) s->warmer_workload = 2;
+        else s->warmer_workload = 1;
+    } else if (!strcmp(key, "MAX_BAT_C")) {
+        int mb = atoi(val);
+        if (mb < 38) mb = 38;
+        if (mb > 44) mb = 44;
+        s->warmer_max_bat_c = mb;
+        int cap = mb - 1;
+        if (cap > 42) cap = 42;
+        if (s->warmer_target_temp_c > cap) s->warmer_target_temp_c = cap;
+    } else if (!strcmp(key, "MAX_CPU_C")) {
+        int mc = atoi(val);
+        if (mc < 60) mc = 60;
+        if (mc > 82) mc = 82;
+        s->warmer_max_cpu_c = mc;
+    } else if (!strcmp(key, "MIN_BAT_PCT")) {
+        int mp = atoi(val);
+        if (mp < 10) mp = 10;
+        if (mp > 80) mp = 80;
+        s->warmer_min_bat_pct = mp;
+    } else if (!strcmp(key, "USB_ONLY")) {
+        s->warmer_usb_only = atoi(val) ? 1 : 0;
+    } else if (!strcmp(key, "KEEP_AWAKE")) {
+        s->warmer_keep_awake = atoi(val) ? 1 : 0;
+    } else {
+        return;
+    }
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "/usr/libexec/u60-warmer-ctl set-kv %s %s", key, val);
+    g_last_warmer_poll_ms = now_ms ? now_ms : 1u;
+    run_bg(cmd);
+}
+
+void state_act_warmer_reset(u60_state_t *s, uint32_t now_ms)
+{
+    if (!s) return;
+    int prev_dur = s->warmer_dur_min;
+    s->warmer_mode = 0;
+    s->warmer_target_w = 4.5;
+    s->warmer_target_temp_c = 38;
+    s->warmer_dur_min = 30;
+    s->warmer_cores = 4;
+    s->warmer_workload = 1;
+    s->warmer_max_bat_c = 42;
+    s->warmer_max_cpu_c = 78;
+    s->warmer_min_bat_pct = 20;
+    s->warmer_usb_only = 0;
+    s->warmer_keep_awake = 1;
+    if (s->warmer_running && prev_dur != 30) {
+        s->warmer_rem_sec = 30 * 60;
+    }
+    g_last_warmer_poll_ms = now_ms ? now_ms : 1u;
+    run_bg("/usr/libexec/u60-warmer-ctl reset");
+}
+
 void state_act_chg_suspend_toggle(u60_state_t *s)
 {
     int next = (s->chg_policy == 2) ? 0 : 2;
@@ -3732,13 +3845,22 @@ void state_load_demo(u60_state_t *s)
     snprintf(s->corp_dns[1].dns, sizeof(s->corp_dns[1].dns), "10.0.0.1");
     s->corp_dns[1].enabled = 0;
     s->warmer_running = 1;
+    s->warmer_mode = 0;
     s->warmer_target_w = 4.5;
+    s->warmer_target_temp_c = 38;
     s->warmer_actual_w = 4.46;
     s->warmer_duty_pct = 58;
     s->warmer_cpu_c = 46;
     s->warmer_bat_c = 31;
     s->warmer_rem_sec = 1620;
     s->warmer_dur_min = 30;
+    s->warmer_cores = 4;
+    s->warmer_workload = 2;
+    s->warmer_max_bat_c = 42;
+    s->warmer_max_cpu_c = 78;
+    s->warmer_min_bat_pct = 20;
+    s->warmer_usb_only = 0;
+    s->warmer_keep_awake = 1;
     s->warmer_throttled = 0;
     s->warmer_reason[0] = '\0';
 }
